@@ -10,6 +10,7 @@ things to do:
 - perhaps also get this running on a web browser and then have a "pop-out" button that does this pop-out functionality
     - and can perhaps experimenting with hosting a server and such to keep this "app" running whenever i head to the url or whatever
 - might need per-monitor dpi scaling to make the text look sharp
+- check and see if there is a taskbar icon associated with the applet or not, because it keeps disappearing on me on the work computer. Figure out a way to make it a selectable window, like by using alt tab and such. this might also be a pillow issue since pillow is not installed on the work computer.
 
 UX:
 settings are saved in %APPDATA%\SitStandTimer\config.json
