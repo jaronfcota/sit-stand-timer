@@ -1,0 +1,1145 @@
+"""
+Sit/Stand Timer for Windows
+===========================
+
+A small desk-health timer that alternates between a SIT period and a STAND
+period, and alerts you every time it is time to switch.
+
+Features
+--------
+* Tiny, resizable, always-on-top window; the text scales to whatever size you
+  make it.
+* Optional borderless mode (no title bar): drag anywhere to move the window,
+  drag the corner grip to resize it.
+* The window automatically simplifies as it shrinks:
+      full layout -> compact layout -> single line ("SIT 12:34").
+* System tray icon (shows sit/stand + paused state, tooltip with the time,
+  right-click menu).
+* Independent sit and stand durations.
+* Start / Pause, Reset (resets the CURRENT timer), Skip.
+* Customizable sound for each change (tone presets, Windows system sounds, or
+  your own .wav file).
+* Persistent Windows toast notification (stays on screen until dismissed).
+
+Setup (one time, only needed for the tray icon)
+-----------------------------------------------
+    pip install pystray pillow
+Without those two packages the timer still works, just with no tray icon.
+
+Running it
+----------
+Double-click this file. The ".pyw" extension tells Windows to run it without
+opening a console window.
+
+Tips
+----
+* Right-click anywhere on the timer for a menu with every control.
+* Double-click the time to toggle compact mode.
+* In borderless mode, hover over the window to reveal the close (x) button and
+  the resize grip.
+
+How the file is organised
+-------------------------
+1. Imports and optional dependencies
+2. Constants and default settings
+3. Standalone helper functions
+   (config, sound, toast notification, tray image, time formatting)
+4. The App class, which owns the window, the timer state, the tray icon and
+   the settings dialog
+5. A tiny entry point at the bottom that creates App and starts it
+"""
+
+# --------------------------------------------------------------------------- #
+# Imports
+# --------------------------------------------------------------------------- #
+import base64        # encodes the PowerShell script we send for the toast notification
+import json          # reads/writes the settings file
+import os            # file paths, environment variables, OS detection
+import queue         # thread-safe hand-off from the tray thread to the Tk thread
+import subprocess    # launches PowerShell (for the toast notification)
+import threading     # runs sounds / notifications without freezing the window
+import time          # monotonic clock for accurate timing
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk   # file picker, popup message, themed widgets
+
+# winsound ships with Python on Windows only. If we're not on Windows (or it's
+# missing for any reason) we set it to None and every sound call quietly does
+# nothing instead of crashing.
+try:
+    import winsound
+except ImportError:  # not on Windows
+    winsound = None
+
+# pystray (tray icon) and Pillow (draws the icon image) are third-party packages.
+# They're optional: TRAY_OK records whether they were importable, and the rest
+# of the program checks this flag before touching the tray.
+try:
+    import pystray
+    from PIL import Image, ImageDraw
+    TRAY_OK = True
+except ImportError:
+    TRAY_OK = False
+
+# --------------------------------------------------------------------------- #
+# Sharp text on high-DPI screens
+# --------------------------------------------------------------------------- #
+# If Windows display scaling is above 100% (125%, 150%, ...) and a program
+# doesn't declare that it understands scaling, Windows renders it at 100% and
+# then stretches the picture, which makes text look fuzzy. Declaring the
+# process "DPI aware" BEFORE the first window is created makes Windows hand
+# us the real pixels, so text is drawn crisply at the true screen resolution.
+# (1 = system DPI aware: sharp on the main display, and the most reliable
+# setting for Tk. SetProcessDPIAware is the older fallback for old Windows.)
+if os.name == "nt":
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+# --------------------------------------------------------------------------- #
+# Constants and defaults
+# --------------------------------------------------------------------------- #
+APP_NAME = "SitStandTimer"
+
+# Settings live in %APPDATA%\SitStandTimer\config.json. Keeping them outside the
+# script means they survive edits to the script and rebuilds of an .exe.
+CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+
+# Every setting and its default value. load_config() starts from this dict and
+# overlays whatever was saved, so newly added settings always have a sane value
+# even when an older config file is loaded.
+DEFAULTS = {
+    "sit_min": 45.0,                  # length of a sitting period, in minutes
+    "stand_min": 15.0,                # length of a standing period, in minutes
+    "sit_sound": "Falling chime",     # sound played when it's time to SIT
+    "stand_sound": "Rising chime",    # sound played when it's time to STAND
+    "sit_wav": "",                    # path of the custom .wav for "time to sit"
+    "stand_wav": "",                  # path of the custom .wav for "time to stand"
+    "repeats": 2,                     # how many times the alert sound repeats
+    "notify": True,                   # show the persistent Windows toast?
+    "topmost": True,                  # keep the timer above other windows?
+    "compact": False,                 # force the compact layout?
+    "borderless": True,               # hide the title bar?
+    "close_to_tray": True,            # does the window's close button hide it to the tray?
+    "geometry": "",                   # remembered window size/position, e.g. "280x190+100+100"
+    "tray_warned": False,             # have we already told the user the tray packages are missing?
+}
+
+# Tone presets for winsound.Beep. Each is a list of (frequency in Hz, duration
+# in milliseconds) pairs played in order. A frequency of 0 means "silence for
+# that many milliseconds" (used to create gaps between beeps).
+BEEP_PRESETS = {
+    "Rising chime": [(659, 150), (784, 150), (988, 300)],
+    "Falling chime": [(988, 150), (784, 150), (659, 300)],
+    "Double beep": [(1000, 180), (0, 100), (1000, 180)],
+    "Triple beep": [(900, 150), (0, 80), (900, 150), (0, 80), (900, 150)],
+    "Alarm": [(880, 200), (660, 200), (880, 200), (660, 200)],
+    "Soft ping": [(1250, 120)],
+}
+
+# Friendly name -> built-in Windows sound alias understood by winsound.PlaySound.
+SYSTEM_SOUNDS = {
+    "Windows Asterisk": "SystemAsterisk",
+    "Windows Exclamation": "SystemExclamation",
+    "Windows Hand": "SystemHand",
+    "Windows Question": "SystemQuestion",
+    "Windows Exit": "SystemExit",
+}
+
+# Two special entries in the sound drop-down that aren't presets/aliases.
+CUSTOM = "Custom WAV file..."   # means "use the .wav path stored in the config"
+SILENT = "None (silent)"        # means "play nothing"
+
+# Everything shown in the sound drop-downs, in display order.
+ALL_SOUNDS = list(BEEP_PRESETS) + list(SYSTEM_SOUNDS) + [CUSTOM, SILENT]
+
+# Background color for each mode. Colors make the mode readable at a glance
+# even when the window is too small to show much text.
+COLORS = {"sit": "#2563eb", "stand": "#16a34a"}   # blue for sit, green for stand
+PAUSED_GRAY = "#6b7280"    # tray-icon color while the timer is paused
+FLASH = "#dc2626"          # red flash when it's time to switch
+
+# Window size thresholds that control which layout is used. These are written
+# for a 96-DPI screen and are multiplied by App.px() to match your real display.
+MIN_W, MIN_H = 70, 26          # smallest the window is allowed to be
+FULL_W, FULL_H = 230, 125      # need at least this much to show buttons + status
+INLINE_H = 75                  # shorter than this -> single "SIT 12:34" line
+
+
+# --------------------------------------------------------------------------- #
+# Config
+# --------------------------------------------------------------------------- #
+def load_config():
+    """Return the settings dict: the defaults overlaid with the saved file.
+
+    If the file doesn't exist yet or is corrupt, we just fall back to defaults
+    rather than crashing on startup.
+    """
+    cfg = dict(DEFAULTS)                      # copy so DEFAULTS itself is never modified
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg.update(json.load(f))          # saved values win over defaults
+    except (OSError, ValueError):             # missing file, bad permissions, or invalid JSON
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    """Write the settings dict to disk as pretty-printed JSON.
+
+    Failures (read-only disk, etc.) are silently ignored: losing a setting is
+    far less bad than crashing a background timer.
+    """
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)   # create the folder on first save
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# Sound
+# --------------------------------------------------------------------------- #
+def play_sound(choice, wav="", repeats=1):
+    """Play the chosen alert sound without blocking the window.
+
+    choice  -- a key of BEEP_PRESETS, a key of SYSTEM_SOUNDS, CUSTOM or SILENT
+    wav     -- path to a .wav file (only used when choice is CUSTOM)
+    repeats -- how many times to play the whole sound
+
+    winsound.Beep and PlaySound (in synchronous mode) block until the sound
+    finishes, which would freeze the UI, so all the playing happens in a
+    background "daemon" thread (one that won't keep the program alive on exit).
+    """
+    if winsound is None or choice == SILENT:
+        return
+
+    def run():
+        # This inner function is what the background thread executes.
+        for _ in range(max(1, int(repeats))):
+            if choice in BEEP_PRESETS:
+                # Play each (frequency, duration) pair in turn.
+                for freq, dur in BEEP_PRESETS[choice]:
+                    if freq <= 0:
+                        time.sleep(dur / 1000)       # a "rest" in the melody
+                    else:
+                        try:
+                            winsound.Beep(freq, dur)
+                        except RuntimeError:         # e.g. no usable audio device
+                            pass
+            elif choice in SYSTEM_SOUNDS:
+                try:
+                    winsound.PlaySound(SYSTEM_SOUNDS[choice], winsound.SND_ALIAS)
+                except RuntimeError:
+                    pass
+            elif choice == CUSTOM and wav and os.path.isfile(wav):
+                try:
+                    winsound.PlaySound(wav, winsound.SND_FILENAME)
+                except RuntimeError:
+                    pass
+            time.sleep(0.3)                          # short gap between repeats
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+# --------------------------------------------------------------------------- #
+# Persistent Windows toast (scenario="reminder" stays on screen until dismissed)
+# --------------------------------------------------------------------------- #
+def show_toast(title, message):
+    """Show a Windows toast notification that stays until the user dismisses it.
+
+    How it works: Python has no built-in way to create Windows toasts, but
+    PowerShell can talk to the Windows notification API. So we build a small
+    PowerShell script, encode it, and run it in a hidden background process.
+
+    The key to "persistent" is scenario="reminder" in the toast XML: Windows
+    keeps reminder toasts on screen (instead of fading them after a few
+    seconds) until you click Dismiss.
+
+    Notes:
+    * Does nothing on non-Windows systems.
+    * Windows' Focus Assist / Do Not Disturb can still suppress toasts.
+    * We borrow PowerShell's app identity ($app below) because toasts must
+      come from a registered app, and this avoids registering our own.
+    """
+    if os.name != "nt":      # "nt" is how Python names Windows
+        return
+
+    def xml_escape(s):
+        """Escape characters that would break the toast's XML."""
+        return (s.replace("&", "&amp;").replace("<", "&lt;")
+                 .replace(">", "&gt;").replace('"', "&quot;"))
+
+    # The toast layout, written in the XML format Windows expects.
+    # - scenario="reminder": stay on screen until dismissed
+    # - <audio silent="true">: we play our own sound, so mute Windows' default one
+    # - the Dismiss action gives the toast a button that closes it
+    # The final .replace doubles any single quotes because the XML is about to be
+    # placed inside a single-quoted PowerShell string.
+    xml = (
+        '<toast scenario="reminder" duration="long">'
+        '<visual><binding template="ToastGeneric">'
+        f"<text>{xml_escape(title)}</text><text>{xml_escape(message)}</text>"
+        "</binding></visual>"
+        '<actions><action content="Dismiss" arguments="dismiss" activationType="system"/></actions>'
+        '<audio silent="true"/>'
+        "</toast>"
+    ).replace("'", "''")
+
+    # The PowerShell script: load the Windows notification classes, parse our
+    # XML, tag the toast (a new toast with the same tag replaces the old one so
+    # they don't pile up), and show it.
+    ps = (
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null\n"
+        "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null\n"
+        "$x = New-Object Windows.Data.Xml.Dom.XmlDocument\n"
+        f"$x.LoadXml('{xml}')\n"
+        "$t = [Windows.UI.Notifications.ToastNotification]::new($x)\n"
+        "$t.Tag = 'sitstand'\n"
+        "$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'\n"
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show($t)\n"
+    )
+    # -EncodedCommand expects the script as base64 of UTF-16-LE text. Encoding it
+    # this way avoids every quoting/escaping headache of passing it on the command line.
+    encoded = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+
+    def run():
+        """Run PowerShell (hidden) in a background thread so the UI never waits on it."""
+        try:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                 "-EncodedCommand", encoded],
+                creationflags=0x08000000,  # CREATE_NO_WINDOW: don't flash a console window
+                timeout=20,
+            )
+        except Exception:                 # PowerShell missing, timed out, etc. - not worth crashing over
+            pass
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+# --------------------------------------------------------------------------- #
+# Tray icon image
+# --------------------------------------------------------------------------- #
+def make_tray_image(mode, active):
+    """Draw and return the 64x64 tray icon for the given state.
+
+    mode   -- "sit" or "stand"
+    active -- True while the timer is running, False while paused
+
+    The icon is a colored circle with a white triangle: a downward triangle for
+    sit, an upward one for stand. The circle is the mode's color while running
+    and gray while paused. (Triangles are drawn as shapes so we don't depend on
+    any font being installed.)
+    """
+    color = COLORS[mode] if active else PAUSED_GRAY
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))      # fully transparent canvas
+    d = ImageDraw.Draw(img)
+    d.ellipse((2, 2, 62, 62), fill=color)
+    if mode == "stand":
+        d.polygon([(32, 14), (50, 44), (14, 44)], fill="white")   # up triangle
+    else:
+        d.polygon([(14, 20), (50, 20), (32, 50)], fill="white")   # down triangle
+    return img
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+def fmt(seconds):
+    """Format a number of seconds as "MM:SS", or "H:MM:SS" once it reaches an hour.
+
+    The 0.999 rounds partial seconds UP, so a countdown shows 00:01 until it
+    truly hits zero rather than showing 00:00 for a whole second early.
+    """
+    s = max(0, int(seconds + 0.999))
+    h, rem = divmod(s, 3600)          # hours, and the seconds left over
+    m, sec = divmod(rem, 60)          # minutes and seconds
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
+
+
+# --------------------------------------------------------------------------- #
+# Main app
+# --------------------------------------------------------------------------- #
+class App:
+    """The whole application: window, timer logic, tray icon and settings.
+
+    Big-picture flow
+    ----------------
+    * __init__ builds the window and starts the tray icon.
+    * tick() runs every 200 ms (scheduled with Tk's `after`). Each tick it
+      subtracts the elapsed real time from `remaining` while the timer is
+      running; when `remaining` reaches 0 it calls switch(alert=True).
+    * refresh() redraws the labels, colors, window title and tray icon from the
+      current state. It is called every tick and after any user action.
+    * Everything the user can do (buttons, right-click menu, tray menu) ends up
+      calling the same few methods: toggle_run, reset, skip, open_settings.
+
+    Threading note
+    --------------
+    Tkinter is NOT thread-safe: only the main thread may touch widgets. The
+    tray icon runs in its own thread, so its menu callbacks never call Tk
+    methods directly. Instead they drop the method into `self.cmd_q`, and
+    tick() (running on the Tk thread) picks them up and runs them safely.
+
+    Display "levels"
+    ----------------
+    _level 0 = full   (mode, big time, status text, buttons)
+    _level 1 = compact (mode + time)
+    _level 2 = inline (a single "SIT 12:34" line)
+    The level is chosen automatically from the window size (see desired_level).
+    """
+
+    def __init__(self):
+        """Load settings, set up timer state, build the window, start the tray."""
+        self.cfg = load_config()
+
+        # ---- timer state ----
+        self.mode = "sit"                          # which period we're in: "sit" or "stand"
+        self.remaining = self.duration("sit")      # seconds left in the current period
+        self.running = False                       # is the countdown ticking?
+        self.started = False                       # has Start ever been pressed (affects wording)?
+        self.last = time.monotonic()               # timestamp of the previous tick
+        self.flash_on = False                      # currently showing the red alert color?
+
+        # ---- plumbing ----
+        self.cmd_q = queue.Queue()   # tray thread -> Tk thread messages (see class docstring)
+        self.tray = None             # the pystray Icon, or None if unavailable
+        self._tray_key = None        # last (mode, running) drawn on the tray icon
+        self._tray_title = None      # last tooltip text sent to the tray icon
+        self._scale_job = None       # pending "rescale fonts" callback id (debounce)
+        self._last_len = 0           # length of the text the fonts were last sized for
+        self._level = 0              # current display level (0 full / 1 compact / 2 inline)
+        self._drag = None            # offset of the mouse within the window while dragging
+        self._rs = None              # (mouse x, y, width, height) at the start of a resize
+        self._resizing = False       # is the user dragging the resize grip right now?
+        self._overlay_shown = False  # are the close button + grip currently visible?
+
+        # ---- the main window ----
+        self.root = tk.Tk()
+        self.root.title("Sit / Stand")
+        self.root.resizable(True, True)
+        # Now that we're DPI aware, window sizes are in REAL pixels. Compute how
+        # much bigger than "normal" (96 DPI) the screen is, e.g. 1.5 at 150%
+        # scaling, so the pixel-based sizes in this file can be scaled to match.
+        self.dpi = max(1.0, self.root.winfo_fpixels("1i") / 96)
+        self.root.minsize(self.px(MIN_W), self.px(MIN_H))
+        # overrideredirect(True) removes the title bar and borders entirely.
+        self.root.overrideredirect(bool(self.cfg["borderless"]))
+        self.root.attributes("-topmost", bool(self.cfg["topmost"]))
+        # Intercept the window's close (X) button so we can hide-to-tray instead.
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        try:
+            # Restore the remembered size/position, or use a default on first run.
+            self.root.geometry(self.cfg["geometry"] or f"{self.px(280)}x{self.px(190)}")
+        except tk.TclError:           # corrupt saved geometry string
+            self.root.geometry(f"{self.px(280)}x{self.px(190)}")
+
+        # One big frame that fills the window; everything else lives inside it.
+        self.frame = tk.Frame(self.root)
+        self.frame.pack(fill="both", expand=True)
+
+        # The text widgets. Fonts and colors are set later by refresh()/apply_scale().
+        self.mode_lbl = tk.Label(self.frame, fg="white")     # "SIT" / "STAND"
+        self.time_lbl = tk.Label(self.frame, fg="white")     # the countdown (or "SIT 12:34" inline)
+        self.status_lbl = tk.Label(self.frame, fg="white")   # "Paused", "Stand up", ...
+
+        # Row of buttons (only visible at level 0).
+        self.btn_row = tk.Frame(self.frame)
+        self.start_btn = self.make_btn("Start", self.toggle_run, width=7)
+        self.make_btn("Reset", self.reset, width=6)
+        self.make_btn("Skip", self.skip, width=6)
+        self.make_btn("\u2699", self.open_settings, width=3)   # the gear symbol
+
+        # Hover-only overlays for borderless mode: a close button and a resize
+        # grip. They're created here but only shown (via place()) on hover.
+        self.close_lbl = tk.Label(self.frame, text="\u2715", font=("Segoe UI", 8, "bold"),
+                                  fg="white", cursor="hand2", padx=3)
+        self.grip_lbl = tk.Label(self.frame, text="\u25e2", font=("Segoe UI", 9),
+                                 fg="white", cursor="size_nw_se")
+        self.close_lbl.bind("<Button-1>", lambda e: self.on_close())
+        # The grip uses press / motion / release to implement drag-to-resize.
+        self.grip_lbl.bind("<ButtonPress-1>", self.grip_press)
+        self.grip_lbl.bind("<B1-Motion>", self.grip_move)
+        self.grip_lbl.bind("<ButtonRelease-1>", self.grip_release)
+
+        # Mouse bindings shared by every part of the timer face:
+        #   left-drag = move the window (borderless only)
+        #   double-click = toggle compact mode
+        #   right-click = context menu
+        for w in (self.frame, self.mode_lbl, self.time_lbl, self.status_lbl, self.btn_row):
+            w.bind("<ButtonPress-1>", self.drag_start)
+            w.bind("<B1-Motion>", self.drag_move)
+            w.bind("<ButtonRelease-1>", self.drag_end)
+            w.bind("<Double-Button-1>", lambda e: self.toggle_compact())
+            w.bind("<Button-3>", self.popup_menu)
+
+        # <Configure> fires whenever the frame changes size, so fonts can rescale.
+        self.frame.bind("<Configure>", self.on_resize)
+        self.layout()
+        self.refresh()
+        self.start_tray()
+        # Kick off the two repeating loops: the timer tick and the hover check.
+        self.root.after(200, self.tick)
+        self.root.after(120, self.poll_hover)
+
+        # One-time heads-up if the tray packages aren't installed.
+        if not TRAY_OK and not self.cfg["tray_warned"]:
+            self.cfg["tray_warned"] = True
+            save_config(self.cfg)
+            self.root.after(500, lambda: messagebox.showinfo(
+                "Tray icon unavailable",
+                "The system tray icon needs two small packages:\n\n"
+                "    pip install pystray pillow\n\n"
+                "The timer works fine without them (this message only shows once)."))
+
+    # ---- UI building ------------------------------------------------------ #
+    def px(self, n):
+        """Scale a pixel size designed for a 96-DPI screen to this screen's real pixels."""
+        return int(n * self.dpi)
+
+    def make_btn(self, text, cmd, width):
+        """Create one white, flat button in the button row and return it.
+
+        text  -- the button label
+        cmd   -- function to call when clicked
+        width -- button width in characters
+        """
+        b = tk.Button(self.btn_row, text=text, command=cmd, width=width,
+                      relief="flat", bg="#ffffff", fg="#111111",
+                      activebackground="#e5e7eb", font=("Segoe UI", 9, "bold"), cursor="hand2")
+        b.pack(side="left", padx=3)
+        return b
+
+    def layout(self):
+        """(Re)pack the widgets for the current display level.
+
+        Tk's pack geometry manager gives space in the order widgets are packed,
+        so the bottom items are packed first; the time label (expand=True) then
+        takes whatever space is left in the middle.
+        """
+        # Start from a clean slate: hide everything, then re-add what's needed.
+        for w in (self.mode_lbl, self.time_lbl, self.status_lbl, self.btn_row):
+            w.pack_forget()
+        if self._level == 0:                       # full: mode / time / status / buttons
+            self.btn_row.pack(side="bottom", pady=(0, 8))
+            self.status_lbl.pack(side="bottom")
+            self.mode_lbl.pack(side="top", fill="x")
+            self.time_lbl.pack(side="top", fill="both", expand=True)
+        elif self._level == 1:                     # compact: just mode + time
+            self.mode_lbl.pack(side="top", fill="x")
+            self.time_lbl.pack(side="top", fill="both", expand=True)
+        else:                                      # inline: only the time label ("SIT 12:34")
+            self.time_lbl.pack(side="top", fill="both", expand=True)
+        # Re-packing can bury the overlays under other widgets, so bring them back on top.
+        if self._overlay_shown:
+            self.close_lbl.lift()
+            self.grip_lbl.lift()
+
+    def toggle_compact(self):
+        """Flip the "force compact layout" setting, save it, and re-fit the display."""
+        self.cfg["compact"] = not self.cfg["compact"]
+        save_config(self.cfg)
+        self.apply_scale()
+
+    # ---- Borderless / move / resize -------------------------------------- #
+    def apply_borderless(self):
+        """Switch the title bar on or off to match cfg["borderless"] at runtime.
+
+        On Windows the window has to be hidden (withdrawn) while its frame style
+        changes, so we withdraw, change, then show it again. We remember the
+        geometry first because toggling the frame can nudge the window.
+        """
+        on = bool(self.cfg["borderless"])
+        was_visible = self.root.state() != "withdrawn"
+        geo = self.root.geometry()
+        self.root.withdraw()
+        self.root.overrideredirect(on)
+        self.root.geometry(geo)
+        if was_visible:
+            self.root.deiconify()
+        self.root.attributes("-topmost", bool(self.cfg["topmost"]))
+        if not on:
+            self.set_overlays(False)    # a normal title bar has its own close/resize
+
+    def drag_start(self, e):
+        """Mouse pressed on the timer face: remember where inside the window we grabbed it."""
+        if self.cfg["borderless"]:
+            # Offset between the mouse (screen coords) and the window's top-left corner.
+            self._drag = (e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y())
+
+    def drag_move(self, e):
+        """Mouse moved with the button held: move the window so the grab point follows the mouse."""
+        if self.cfg["borderless"] and self._drag:
+            self.root.geometry(f"+{e.x_root - self._drag[0]}+{e.y_root - self._drag[1]}")
+
+    def drag_end(self, _e):
+        """Mouse released: stop dragging and remember the new position."""
+        if self._drag:
+            self._drag = None
+            self.remember_geometry()
+
+    def grip_press(self, e):
+        """Resize grip pressed: record the mouse position and the current window size."""
+        self._resizing = True
+        self._rs = (e.x_root, e.y_root, self.root.winfo_width(), self.root.winfo_height())
+
+    def grip_move(self, e):
+        """Resize grip dragged: new size = old size + how far the mouse has moved."""
+        if not self._rs:
+            return
+        x0, y0, w0, h0 = self._rs
+        w = max(self.px(MIN_W), w0 + e.x_root - x0)      # never smaller than the minimum
+        h = max(self.px(MIN_H), h0 + e.y_root - y0)
+        self.root.geometry(f"{w}x{h}")           # size only, so the position is untouched
+
+    def grip_release(self, _e):
+        """Resize finished: clear the drag state and remember the new size."""
+        self._resizing = False
+        self._rs = None
+        self.remember_geometry()
+
+    def set_overlays(self, show):
+        """Show or hide the close button and resize grip (no-op if already in that state).
+
+        place() positions a widget at exact coordinates on top of the others:
+        relx/rely are fractions of the parent's size (1.0 = right/bottom edge)
+        and anchor says which corner of the overlay sits at that point.
+        """
+        if show == self._overlay_shown:
+            return
+        self._overlay_shown = show
+        if show:
+            self.close_lbl.place(relx=1.0, x=-2, y=2, anchor="ne")        # top-right
+            self.grip_lbl.place(relx=1.0, rely=1.0, anchor="se")          # bottom-right
+            self.close_lbl.lift()
+            self.grip_lbl.lift()
+        else:
+            self.close_lbl.place_forget()
+            self.grip_lbl.place_forget()
+
+    def poll_hover(self):
+        """Every 120 ms, show the overlays only while the mouse is over the window.
+
+        We poll the global pointer position instead of using <Enter>/<Leave>
+        events because those fire repeatedly as the mouse crosses child widgets,
+        which makes the overlays flicker. The grip stays visible mid-resize
+        even if the pointer momentarily lags outside the window.
+        """
+        show = False
+        if self.cfg["borderless"] and self.root.state() != "withdrawn":
+            px, py = self.root.winfo_pointerxy()                      # mouse position on screen
+            rx, ry = self.root.winfo_rootx(), self.root.winfo_rooty() # window's top-left on screen
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+            show = (rx <= px < rx + w and ry <= py < ry + h) or self._resizing
+        self.set_overlays(show)
+        self.root.after(120, self.poll_hover)    # schedule the next check
+
+    # ---- Right-click menu -------------------------------------------------- #
+    def popup_menu(self, e):
+        """Build and show the right-click context menu at the mouse position.
+
+        The menu is rebuilt on every right-click so its labels reflect the
+        current state (e.g. "Pause" vs "Resume", "Reset sit timer" vs "Reset
+        stand timer", and which checkboxes are ticked).
+        """
+        m = tk.Menu(self.root, tearoff=0)
+        run_label = "Pause" if self.running else ("Resume" if self.started else "Start")
+        m.add_command(label=run_label, command=self.toggle_run)
+        m.add_command(label=f"Reset {self.mode} timer", command=self.reset)
+        m.add_command(label="Skip to other mode", command=self.skip)
+        m.add_separator()
+
+        # Checkbutton menu items need Tk variables to hold their ticked state.
+        compact_v = tk.BooleanVar(value=self.cfg["compact"])
+        border_v = tk.BooleanVar(value=self.cfg["borderless"])
+        top_v = tk.BooleanVar(value=self.cfg["topmost"])
+        m._keep = (compact_v, border_v, top_v)   # keep references so Python doesn't garbage-collect them
+
+        def set_compact():
+            """Apply the 'Compact mode' checkbox."""
+            self.cfg["compact"] = compact_v.get()
+            save_config(self.cfg)
+            self.apply_scale()
+
+        def set_border():
+            """Apply the 'Hide title bar' checkbox."""
+            self.cfg["borderless"] = border_v.get()
+            save_config(self.cfg)
+            self.apply_borderless()
+
+        def set_top():
+            """Apply the 'Always on top' checkbox."""
+            self.cfg["topmost"] = top_v.get()
+            save_config(self.cfg)
+            self.root.attributes("-topmost", self.cfg["topmost"])
+
+        m.add_checkbutton(label="Compact mode", variable=compact_v, command=set_compact)
+        m.add_checkbutton(label="Hide title bar", variable=border_v, command=set_border)
+        m.add_checkbutton(label="Always on top", variable=top_v, command=set_top)
+        m.add_separator()
+        m.add_command(label="Settings...", command=self.open_settings)
+        if self.tray:
+            m.add_command(label="Hide to tray", command=self.toggle_window)
+        m.add_command(label="Quit", command=self.quit_app)
+        try:
+            # Giving the window focus first helps the menu dismiss properly when
+            # the user clicks elsewhere (borderless windows are quirky here).
+            self.root.focus_force()
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()     # always release Tk's mouse grab, even if popup fails
+
+    # ---- Scaling ---------------------------------------------------------- #
+    def on_resize(self, _event=None):
+        """The frame changed size: schedule a font rescale.
+
+        Resizing fires a flood of events, so we "debounce": cancel any pending
+        rescale and schedule a fresh one 30 ms out. Only the last event in a
+        burst actually does the work.
+        """
+        if self._scale_job:
+            self.root.after_cancel(self._scale_job)
+        self._scale_job = self.root.after(30, self.apply_scale)
+
+    def desired_level(self, w, h):
+        """Pick the display level (0/1/2) for a window of w x h pixels.
+
+        Level 0 needs enough room for the buttons and isn't used when compact
+        is forced. Otherwise a short window gets the single-line level 2, and
+        anything else gets level 1.
+        """
+        if not self.cfg["compact"] and w >= self.px(FULL_W) and h >= self.px(FULL_H):
+            return 0
+        return 2 if h < self.px(INLINE_H) else 1
+
+    def apply_scale(self):
+        """Choose the layout level and size the fonts to fill the window.
+
+        Font sizes are given as NEGATIVE numbers, which Tk interprets as pixels
+        instead of points. That lets us compute sizes directly from the window's
+        pixel dimensions. The size is the smaller of what the height allows and
+        what the width allows, so text always fits both ways.
+        """
+        self._scale_job = None                   # this pending job is now running
+        w, h = self.frame.winfo_width(), self.frame.winfo_height()
+        if w < 20 or h < 10:                      # window not drawn/laid out yet
+            return
+        lvl = self.desired_level(w, h)
+        if lvl != self._level:                    # crossed a size threshold: swap layouts
+            self._level = lvl
+            self.layout()
+            self.refresh()
+
+        chars = max(5, len(self.time_lbl.cget("text")))   # how many characters must fit across
+        if self._level == 2:
+            t = (h - 6) / 1.3                     # one line of text
+        elif self._level == 1:
+            t = (h - 6) / 2.0                     # mode label + time label stacked
+        else:
+            t = (h - self.px(52) - 6) / 2.0                # also reserve room for status line + buttons
+        t = min(t, (w - 10) / (chars * 0.60))     # Consolas chars are ~0.6x as wide as tall
+        t = max(8, int(t))
+        self.time_lbl.configure(font=("Consolas", -t, "bold"))
+        self.mode_lbl.configure(font=("Segoe UI", -max(8, int(t * 0.5)), "bold"))
+        self.status_lbl.configure(font=("Segoe UI", -max(10, min(16, int(t * 0.22)))))
+        self._last_len = chars
+
+    # ---- State ------------------------------------------------------------ #
+    def duration(self, mode):
+        """Length of the given mode's period in seconds (never less than 1 second)."""
+        return max(1.0, float(self.cfg[f"{mode}_min"]) * 60)
+
+    def color(self):
+        """Current background color: red while flashing, otherwise the mode's color."""
+        return FLASH if self.flash_on else COLORS[self.mode]
+
+    def refresh(self):
+        """Redraw everything that depends on state: colors, text, buttons, title, tray.
+
+        Safe and cheap to call as often as we like; it only reads state and
+        updates widgets.
+        """
+        c = self.color()
+        for w in (self.frame, self.mode_lbl, self.time_lbl, self.status_lbl,
+                  self.btn_row, self.close_lbl, self.grip_lbl):
+            w.configure(bg=c)
+        time_text = fmt(self.remaining)
+        word = "SIT" if self.mode == "sit" else "STAND"
+        # At the single-line level the mode word is merged into the time label.
+        shown = f"{word} {time_text}" if self._level == 2 else time_text
+        self.mode_lbl.configure(text=word)
+        self.time_lbl.configure(text=shown)
+        # If the text got longer/shorter (e.g. 59:59 -> 1:00:00 style changes),
+        # the fonts need re-fitting.
+        if len(shown) != self._last_len and self._scale_job is None:
+            self._scale_job = self.root.after(10, self.apply_scale)
+        if not self.started:
+            status = "Press Start"
+        elif self.running:
+            status = "Sit down" if self.mode == "sit" else "Stand up"
+        else:
+            status = "\u23f8 Paused"
+        self.status_lbl.configure(text=status)
+        self.start_btn.configure(text="Pause" if self.running else ("Resume" if self.started else "Start"))
+        label = "Sit" if self.mode == "sit" else "Stand"
+        self.root.title(f"{label} {time_text}")      # also shows in the taskbar / Alt-Tab
+        self.update_tray(label, time_text)
+
+    def tick(self):
+        """The heartbeat: runs every 200 ms for the life of the program.
+
+        1. Run any commands queued by the tray thread.
+        2. If running, subtract the real time since the last tick.
+        3. If time is up, switch modes (with an alert).
+        4. Redraw and schedule the next tick.
+
+        We measure real elapsed time with time.monotonic() instead of assuming
+        "200 ms passed". That keeps the countdown accurate even if a tick runs
+        late, and monotonic() never jumps when the system clock changes.
+        """
+        self.drain_commands()
+        now = time.monotonic()
+        if self.running:
+            self.remaining -= now - self.last
+            if self.remaining <= 0:
+                self.switch(alert=True)
+        self.last = now
+        self.refresh()
+        self.root.after(200, self.tick)
+
+    def toggle_run(self):
+        """Start, pause or resume the countdown.
+
+        Resetting `last` to "now" matters: without it, the time spent paused
+        would be subtracted on the next tick.
+        """
+        self.running = not self.running
+        self.started = True
+        self.last = time.monotonic()
+        self.refresh()
+
+    def reset(self):
+        """Reset the CURRENT timer to its full length.
+
+        Sit stays sit and stand stays stand. The running/paused state is left
+        exactly as it was, so a running timer restarts and a paused timer stays
+        paused at the full time.
+        """
+        self.remaining = self.duration(self.mode)
+        self.last = time.monotonic()
+        self.flash_on = False
+        self.refresh()
+
+    def skip(self):
+        """Jump straight to the other mode, without playing a sound or notification."""
+        self.switch(alert=False)
+
+    def switch(self, alert):
+        """Flip between sit and stand and load the new period's full time.
+
+        alert -- True when the switch was caused by the timer running out (play
+                 the sound, show the toast, flash); False for a manual skip.
+        """
+        self.mode = "stand" if self.mode == "sit" else "sit"
+        self.remaining = self.duration(self.mode)
+        self.last = time.monotonic()
+        if alert:
+            self.alert()
+
+    # ---- Alerts ----------------------------------------------------------- #
+    def alert(self):
+        """Tell the user it's time to switch: sound, toast, and a red flash.
+
+        Called right after the mode has flipped, so self.mode is the mode the
+        user should now be in.
+        """
+        m = self.mode
+        play_sound(self.cfg[f"{m}_sound"], self.cfg[f"{m}_wav"], self.cfg["repeats"])
+        if self.cfg["notify"]:
+            if m == "stand":
+                show_toast("Time to STAND", f"Stand for {self.cfg['stand_min']:g} minutes.")
+            else:
+                show_toast("Time to SIT", f"Sit for {self.cfg['sit_min']:g} minutes.")
+        # If the window is tucked away in the tray, leave it there (sound + toast do the job).
+        if self.root.state() != "withdrawn":
+            self.root.deiconify()    # un-minimize if needed
+            self.root.lift()         # bring above other windows
+        self.flash(8)
+
+    def flash(self, n):
+        """Blink the background red/normal; n is how many toggles remain.
+
+        Each call flips the color and schedules itself again 350 ms later until
+        n reaches 0. (8 toggles = 4 red flashes over about 2.8 seconds.)
+        """
+        if n <= 0:
+            self.flash_on = False
+            return
+        self.flash_on = not self.flash_on
+        self.root.after(350, lambda: self.flash(n - 1))
+
+    # ---- Tray ------------------------------------------------------------- #
+    def start_tray(self):
+        """Create the system tray icon and its right-click menu (if pystray is available).
+
+        run_detached() starts the tray's own message loop in a background thread
+        so it runs alongside Tk's mainloop. Because that thread must not touch
+        Tk widgets directly, every menu action is wrapped by `post` so that it
+        merely puts the real method on cmd_q; tick() runs it on the Tk thread.
+        """
+        if not TRAY_OK:
+            return
+        q = self.cmd_q
+
+        def post(fn):
+            """Wrap `fn` so that calling the result queues `fn` instead of running it.
+
+            pystray calls menu callbacks with (icon, item) arguments, so the
+            wrapper accepts those (and ignores them).
+            """
+            return lambda icon=None, item=None: q.put(fn)
+
+        menu = pystray.Menu(
+            # default=True makes this the action for a left-click on the icon.
+            pystray.MenuItem("Show / Hide window", post(self.toggle_window), default=True),
+            # A callable as the text is re-evaluated each time the menu opens,
+            # so the label always matches the current state.
+            pystray.MenuItem(lambda item: "Pause" if self.running else ("Resume" if self.started else "Start"),
+                             post(self.toggle_run)),
+            pystray.MenuItem(lambda item: f"Reset {self.mode} timer", post(self.reset)),
+            pystray.MenuItem("Skip to other mode", post(self.skip)),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Settings...", post(self.show_settings_from_tray)),
+            pystray.MenuItem("Quit", post(self.quit_app)),
+        )
+        try:
+            self.tray = pystray.Icon(APP_NAME, make_tray_image(self.mode, False), "Sit / Stand Timer", menu)
+            self.tray.run_detached()
+        except Exception:
+            self.tray = None     # tray failed to start; carry on without it
+
+    def update_tray(self, label, time_text):
+        """Refresh the tray icon image and tooltip from the current state.
+
+        To avoid needless work (this is called ~5 times a second) the icon is
+        only redrawn when the (mode, running) pair changes, and the tooltip is
+        only updated when its text changes.
+        """
+        if not self.tray:
+            return
+        active = self.running
+        key = (self.mode, active)
+        try:
+            if key != self._tray_key:
+                self.tray.icon = make_tray_image(self.mode, active)
+                self._tray_key = key
+            title = f"{label} - {time_text}" + ("" if active else " (paused)")
+            if title != self._tray_title:
+                self.tray.title = title
+                self._tray_title = title
+        except Exception:        # the tray can misbehave during shutdown; never crash over it
+            pass
+
+    def drain_commands(self):
+        """Run every callable waiting in cmd_q (put there by the tray thread).
+
+        Called from tick(), i.e. on the Tk thread, where touching widgets is safe.
+        """
+        try:
+            while True:
+                self.cmd_q.get_nowait()()   # take one callable off the queue and call it
+        except queue.Empty:                 # raised when the queue has nothing left
+            pass
+
+    def remember_geometry(self):
+        """Store the window's current size/position in the config and save it.
+
+        Only done when the window is in its normal state: while hidden or
+        minimized, geometry() would report misleading values.
+        """
+        if self.root.state() == "normal":
+            self.cfg["geometry"] = self.root.geometry()
+            save_config(self.cfg)
+
+    def toggle_window(self):
+        """Hide the window to the tray if it's showing, or show it if it's hidden."""
+        if self.root.state() in ("withdrawn", "iconic"):
+            self.show_window()
+        else:
+            self.remember_geometry()
+            self.root.withdraw()
+
+    def show_window(self):
+        """Bring the window back from the tray/minimized state and focus it."""
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
+    def show_settings_from_tray(self):
+        """Tray's "Settings..." item: make sure the window is visible, then open settings."""
+        self.show_window()
+        self.open_settings()
+
+    # ---- Settings --------------------------------------------------------- #
+    def open_settings(self):
+        """Open the settings dialog.
+
+        All the controls are bound to temporary Tk variables (sit_var, etc.).
+        Nothing touches self.cfg until the user presses Save (see apply()), so
+        Cancel really does cancel.
+        """
+        win = tk.Toplevel(self.root)             # a separate dialog window
+        win.title("Settings")
+        win.resizable(False, False)
+        win.transient(self.root)                 # tie it to the main window
+        win.attributes("-topmost", True)         # keep it above the always-on-top timer
+        pad = {"padx": 8, "pady": 5}             # shared grid padding
+
+        # --- durations ---
+        sit_var = tk.StringVar(value=f"{self.cfg['sit_min']:g}")      # :g drops a trailing ".0"
+        stand_var = tk.StringVar(value=f"{self.cfg['stand_min']:g}")
+        ttk.Label(win, text="Sit duration (min)").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Spinbox(win, from_=0.1, to=480, increment=5, width=8, textvariable=sit_var).grid(row=0, column=1, **pad)
+        ttk.Label(win, text="Stand duration (min)").grid(row=1, column=0, sticky="w", **pad)
+        ttk.Spinbox(win, from_=0.1, to=480, increment=5, width=8, textvariable=stand_var).grid(row=1, column=1, **pad)
+
+        ttk.Separator(win).grid(row=2, column=0, columnspan=4, sticky="ew", pady=4)
+
+        # --- sounds: one block of controls for sit, one for stand ---
+        vars_ = {}    # {"sit": (sound_var, wav_var), "stand": (sound_var, wav_var)}
+        for i, (label, key) in enumerate((("Sound when time to SIT", "sit"),
+                                          ("Sound when time to STAND", "stand"))):
+            row = 3 + i * 2                       # each block uses two grid rows
+            sv = tk.StringVar(value=self.cfg[f"{key}_sound"])    # selected sound name
+            wv = tk.StringVar(value=self.cfg[f"{key}_wav"])      # custom .wav path
+            vars_[key] = (sv, wv)
+            ttk.Label(win, text=label).grid(row=row, column=0, sticky="w", **pad)
+            ttk.Combobox(win, textvariable=sv, values=ALL_SOUNDS, state="readonly",
+                         width=22).grid(row=row, column=1, columnspan=2, **pad)
+            # Default arguments (s=sv, w=wv) freeze this loop iteration's variables.
+            # Without them, every button would use the LAST iteration's values.
+            ttk.Button(win, text="Test", width=6,
+                       command=lambda s=sv, w=wv: play_sound(s.get(), w.get(), 1)).grid(row=row, column=3, **pad)
+
+            def browse(s=sv, w=wv):
+                """Let the user pick a .wav file; selecting one switches the sound to CUSTOM."""
+                p = filedialog.askopenfilename(parent=win, title="Choose a .wav file",
+                                               filetypes=[("WAV audio", "*.wav")])
+                if p:
+                    w.set(p)
+                    s.set(CUSTOM)
+
+            ttk.Label(win, textvariable=wv, foreground="#666", width=30).grid(
+                row=row + 1, column=0, columnspan=3, sticky="w", padx=8)
+            ttk.Button(win, text="Browse .wav", command=browse).grid(row=row + 1, column=3, **pad)
+
+        ttk.Separator(win).grid(row=7, column=0, columnspan=4, sticky="ew", pady=4)
+
+        # --- repeat count and checkboxes ---
+        rep_var = tk.StringVar(value=str(self.cfg["repeats"]))
+        ttk.Label(win, text="Repeat sound").grid(row=8, column=0, sticky="w", **pad)
+        ttk.Spinbox(win, from_=1, to=10, width=8, textvariable=rep_var).grid(row=8, column=1, **pad)
+
+        notify_var = tk.BooleanVar(value=self.cfg["notify"])
+        top_var = tk.BooleanVar(value=self.cfg["topmost"])
+        tray_var = tk.BooleanVar(value=self.cfg["close_to_tray"])
+        border_var = tk.BooleanVar(value=self.cfg["borderless"])
+        ttk.Checkbutton(win, text="Persistent Windows notification", variable=notify_var).grid(
+            row=9, column=0, columnspan=3, sticky="w", **pad)
+        ttk.Button(win, text="Test", width=6,
+                   command=lambda: show_toast("Sit/Stand test", "This is what the alert looks like.")).grid(
+            row=9, column=3, **pad)
+        ttk.Checkbutton(win, text="Keep timer window on top", variable=top_var).grid(
+            row=10, column=0, columnspan=3, sticky="w", **pad)
+        tray_cb = ttk.Checkbutton(win, text="Close button minimizes to tray", variable=tray_var)
+        tray_cb.grid(row=11, column=0, columnspan=3, sticky="w", **pad)
+        if not TRAY_OK:
+            tray_cb.state(["disabled"])          # meaningless without a tray icon
+        ttk.Checkbutton(win, text="Hide title bar (drag to move, corner grip to resize)",
+                        variable=border_var).grid(row=12, column=0, columnspan=4, sticky="w", **pad)
+
+        def to_float(v, default):
+            """Parse a spinbox's text as a number (minimum 0.1); keep `default` if it isn't one."""
+            try:
+                return max(0.1, float(v.get()))
+            except ValueError:
+                return default
+
+        def apply():
+            """Save button: copy every control's value into self.cfg and apply it."""
+            old_sit, old_stand = self.cfg["sit_min"], self.cfg["stand_min"]
+            self.cfg["sit_min"] = to_float(sit_var, old_sit)
+            self.cfg["stand_min"] = to_float(stand_var, old_stand)
+            for key, (sv, wv) in vars_.items():
+                self.cfg[f"{key}_sound"] = sv.get()
+                self.cfg[f"{key}_wav"] = wv.get()
+            try:
+                self.cfg["repeats"] = max(1, min(10, int(float(rep_var.get()))))
+            except ValueError:
+                pass                              # bad input: keep the old value
+            self.cfg["notify"] = bool(notify_var.get())
+            self.cfg["topmost"] = bool(top_var.get())
+            self.cfg["close_to_tray"] = bool(tray_var.get())
+            border_changed = bool(border_var.get()) != bool(self.cfg["borderless"])
+            self.cfg["borderless"] = bool(border_var.get())
+            self.root.attributes("-topmost", self.cfg["topmost"])
+
+            # If the user changed the duration of the period we're currently in,
+            # shift the live countdown by the same amount (so lengthening a
+            # 45-minute sit to 60 adds 15 minutes to what's left).
+            old = old_sit if self.mode == "sit" else old_stand
+            new = self.cfg[f"{self.mode}_min"]
+            self.remaining = max(1.0, self.remaining + (new - old) * 60)
+            save_config(self.cfg)
+            win.destroy()
+            if border_changed:                   # do this after closing the dialog
+                self.apply_borderless()
+
+        btns = ttk.Frame(win)
+        btns.grid(row=13, column=0, columnspan=4, pady=10)
+        ttk.Button(btns, text="Save", command=apply).pack(side="left", padx=6)
+        ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="left", padx=6)
+
+    # ---- Lifecycle -------------------------------------------------------- #
+    def on_close(self):
+        """The window's close button (X) was pressed.
+
+        With a tray icon and "close to tray" enabled we just hide the window and
+        keep timing in the background; otherwise we quit completely.
+        """
+        if self.tray and self.cfg["close_to_tray"]:
+            self.remember_geometry()     # also saves the config to disk
+            self.root.withdraw()
+        else:
+            self.quit_app()
+
+    def quit_app(self):
+        """Save settings, stop the tray icon, and close the program."""
+        self.remember_geometry()
+        save_config(self.cfg)
+        if self.tray:
+            try:
+                self.tray.stop()     # ends the tray thread and removes the icon
+            except Exception:
+                pass
+        self.root.destroy()          # ends Tk's mainloop, which ends the program
+
+    def run(self):
+        """Hand control to Tk's event loop. Returns only when the window is destroyed."""
+        self.root.mainloop()
+
+
+# --------------------------------------------------------------------------- #
+# Entry point
+# --------------------------------------------------------------------------- #
+# This block runs only when the file is executed directly (double-clicked or
+# `python sit_stand_timer.pyw`), not when it is imported by another script.
+if __name__ == "__main__":
+    App().run()

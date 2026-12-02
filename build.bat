@@ -1,0 +1,1 @@
+python -m PyInstaller --onefile --noconsole --hidden-import pystray._win32 sit_stand_timer.pyw
