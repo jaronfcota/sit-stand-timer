@@ -1,3 +1,6 @@
+This is a little app that I am created with the use of AI tools. Throughout this process I am also learning very specifically how GitHub works so that I can have version control of this script and others that "I" should choose to "create" and have access to these scripts/apps from wherever.
+
+
 things to do:
 - ~~add a system tray icon thing~~
 - ~~be able to adjust the size of the window~~
