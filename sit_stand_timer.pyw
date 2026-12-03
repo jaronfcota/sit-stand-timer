@@ -58,9 +58,12 @@ import base64        # encodes the PowerShell script we send for the toast notif
 import json          # reads/writes the settings file
 import os            # file paths, environment variables, OS detection
 import queue         # thread-safe hand-off from the tray thread to the Tk thread
+import re            # parses the saved window geometry string
 import subprocess    # launches PowerShell (for the toast notification)
+import sys           # access to the exception currently being handled
 import threading     # runs sounds / notifications without freezing the window
 import time          # monotonic clock for accurate timing
+import traceback     # formats errors for the error log
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk   # file picker, popup message, themed widgets
 
@@ -111,6 +114,8 @@ APP_NAME = "SitStandTimer"
 # script means they survive edits to the script and rebuilds of an .exe.
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+# Any crash is written here, because a .pyw program has no console to show errors in.
+LOG_PATH = os.path.join(CONFIG_DIR, "error.log")
 
 # Every setting and its default value. load_config() starts from this dict and
 # overlays whatever was saved, so newly added settings always have a sane value
@@ -203,6 +208,22 @@ def save_config(cfg):
         os.makedirs(CONFIG_DIR, exist_ok=True)   # create the folder on first save
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
+    except OSError:
+        pass
+
+
+def log_error(exc_info=None):
+    """Append an error (and a timestamp) to error.log next to the config file.
+
+    A .pyw program runs with no console window, so without this a crash would
+    just look like "nothing happened". exc_info is a (type, value, traceback)
+    tuple; if omitted, the exception currently being handled is used.
+    """
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
+            f.write("".join(traceback.format_exception(*(exc_info or sys.exc_info()))) + "\n")
     except OSError:
         pass
 
@@ -444,6 +465,11 @@ class App:
             self.root.geometry(self.cfg["geometry"] or f"{self.px(280)}x{self.px(190)}")
         except tk.TclError:           # corrupt saved geometry string
             self.root.geometry(f"{self.px(280)}x{self.px(190)}")
+        # Errors inside Tk callbacks are logged to error.log instead of vanishing.
+        self.root.report_callback_exception = lambda *exc: log_error(exc)
+        # If the remembered position is off-screen (e.g. a monitor was unplugged
+        # or the display scaling changed), move the window back into view.
+        self.ensure_on_screen()
 
         # One big frame that fills the window; everything else lives inside it.
         self.frame = tk.Frame(self.root)
@@ -492,6 +518,8 @@ class App:
         # Kick off the two repeating loops: the timer tick and the hover check.
         self.root.after(200, self.tick)
         self.root.after(120, self.poll_hover)
+        # Make absolutely sure the window is visible and on top once it has been drawn.
+        self.root.after(150, self.show_window)
 
         # One-time heads-up if the tray packages aren't installed.
         if not TRAY_OK and not self.cfg["tray_warned"]:
@@ -689,6 +717,7 @@ class App:
         m.add_checkbutton(label="Always on top", variable=top_v, command=set_top)
         m.add_separator()
         m.add_command(label="Settings...", command=self.open_settings)
+        m.add_command(label="Reset window position", command=self.reset_window_position)
         if self.tray:
             m.add_command(label="Hide to tray", command=self.toggle_window)
         m.add_command(label="Quit", command=self.quit_app)
@@ -929,6 +958,7 @@ class App:
             pystray.MenuItem("Skip to other mode", post(self.skip)),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Settings...", post(self.show_settings_from_tray)),
+            pystray.MenuItem("Reset window position", post(self.reset_window_position)),
             pystray.MenuItem("Quit", post(self.quit_app)),
         )
         try:
@@ -993,6 +1023,43 @@ class App:
         self.root.deiconify()
         self.root.lift()
         self.root.focus_force()
+
+    def ensure_on_screen(self):
+        """If the window is positioned (almost) entirely off-screen, move it back.
+
+        Reads the saved "WIDTHxHEIGHT+X+Y" geometry and checks that at least a
+        small margin of the window overlaps the visible desktop. If not, the
+        window is reset to the top-right corner of the main screen.
+        """
+        try:
+            self.root.update_idletasks()
+            m = re.match(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", self.root.geometry())
+            if not m:
+                return                          # no explicit position saved; nothing to check
+            w, h, x, y = (int(v) for v in m.groups())
+            # The "virtual root" is the whole desktop (all monitors together).
+            vx, vy = self.root.winfo_vrootx(), self.root.winfo_vrooty()
+            vw = self.root.winfo_vrootwidth() or self.root.winfo_screenwidth()
+            vh = self.root.winfo_vrootheight() or self.root.winfo_screenheight()
+            margin = self.px(40)
+            off_screen = (x + w < vx + margin or x > vx + vw - margin or
+                          y + h < vy + margin or y > vy + vh - margin)
+            if off_screen:
+                self.reset_window_position()
+        except Exception:
+            log_error()
+
+    def reset_window_position(self):
+        """Put the window back at its default size in the top-right of the main screen.
+
+        Also available from the right-click and tray menus, as a rescue if the
+        window ever ends up somewhere you can't see or reach.
+        """
+        w, h = self.px(280), self.px(190)
+        x = max(0, self.root.winfo_screenwidth() - w - self.px(20))
+        self.root.geometry(f"{w}x{h}+{x}+{self.px(20)}")
+        self.show_window()
+        self.remember_geometry()
 
     def show_settings_from_tray(self):
         """Tray's "Settings..." item: make sure the window is visible, then open settings."""
@@ -1158,4 +1225,19 @@ class App:
 # This block runs only when the file is executed directly (double-clicked or
 # `python sit_stand_timer.pyw`), not when it is imported by another script.
 if __name__ == "__main__":
-    App().run()
+    try:
+        App().run()
+    except Exception:
+        # Startup/crash safety net: write the error to error.log and, on
+        # Windows, show a message box so the failure isn't silent.
+        log_error()
+        if os.name == "nt":
+            try:
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(
+                    0,
+                    "The Sit/Stand Timer hit an error and could not start.\n\n"
+                    f"Details were saved to:\n{LOG_PATH}",
+                    "Sit/Stand Timer", 0x10)   # 0x10 = error icon
+            except Exception:
+                pass
