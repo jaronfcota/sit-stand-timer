@@ -17,6 +17,8 @@ Features
   right-click menu).
 * Independent sit and stand durations.
 * Start / Pause, Reset (resets the CURRENT timer), Skip.
+* Optional "auto-start" setting: when turned off, the timer switches modes at
+  the end of a period but waits for you to start the next one yourself.
 * Customizable sound for each change (tone presets, Windows system sounds, or
   your own .wav file).
 * Persistent Windows toast notification (stays on screen until dismissed).
@@ -122,6 +124,8 @@ DEFAULTS = {
     "stand_wav": "",                  # path of the custom .wav for "time to stand"
     "repeats": 2,                     # how many times the alert sound repeats
     "notify": True,                   # show the persistent Windows toast?
+    "auto_start": True,               # after a switch, start the next period automatically?
+                                      # (False = switch modes, then wait for you to press Start)
     "topmost": True,                  # keep the timer above other windows?
     "compact": False,                 # force the compact layout?
     "borderless": True,               # hide the title bar?
@@ -846,10 +850,18 @@ class App:
 
         alert -- True when the switch was caused by the timer running out (play
                  the sound, show the toast, flash); False for a manual skip.
+
+        If the "auto_start" setting is off, a switch caused by the timer
+        running out leaves the new period paused at its full length, waiting
+        for the user to press Start. A manual skip never changes whether the
+        timer is running, since the user is already interacting with it.
         """
         self.mode = "stand" if self.mode == "sit" else "sit"
         self.remaining = self.duration(self.mode)
         self.last = time.monotonic()
+        if alert and not self.cfg["auto_start"]:
+            self.running = False     # stop counting down until the user restarts it
+            self.started = False     # status line goes back to "Press Start"
         if alert:
             self.alert()
 
@@ -1051,6 +1063,7 @@ class App:
         top_var = tk.BooleanVar(value=self.cfg["topmost"])
         tray_var = tk.BooleanVar(value=self.cfg["close_to_tray"])
         border_var = tk.BooleanVar(value=self.cfg["borderless"])
+        auto_var = tk.BooleanVar(value=self.cfg["auto_start"])
         ttk.Checkbutton(win, text="Persistent Windows notification", variable=notify_var).grid(
             row=9, column=0, columnspan=3, sticky="w", **pad)
         ttk.Button(win, text="Test", width=6,
@@ -1064,6 +1077,8 @@ class App:
             tray_cb.state(["disabled"])          # meaningless without a tray icon
         ttk.Checkbutton(win, text="Hide title bar (drag to move, corner grip to resize)",
                         variable=border_var).grid(row=12, column=0, columnspan=4, sticky="w", **pad)
+        ttk.Checkbutton(win, text="Auto-start the next timer after a switch",
+                        variable=auto_var).grid(row=13, column=0, columnspan=4, sticky="w", **pad)
 
         def to_float(v, default):
             """Parse a spinbox's text as a number (minimum 0.1); keep `default` if it isn't one."""
@@ -1087,6 +1102,7 @@ class App:
             self.cfg["notify"] = bool(notify_var.get())
             self.cfg["topmost"] = bool(top_var.get())
             self.cfg["close_to_tray"] = bool(tray_var.get())
+            self.cfg["auto_start"] = bool(auto_var.get())
             border_changed = bool(border_var.get()) != bool(self.cfg["borderless"])
             self.cfg["borderless"] = bool(border_var.get())
             self.root.attributes("-topmost", self.cfg["topmost"])
@@ -1103,7 +1119,7 @@ class App:
                 self.apply_borderless()
 
         btns = ttk.Frame(win)
-        btns.grid(row=13, column=0, columnspan=4, pady=10)
+        btns.grid(row=14, column=0, columnspan=4, pady=10)
         ttk.Button(btns, text="Save", command=apply).pack(side="left", padx=6)
         ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="left", padx=6)
 
