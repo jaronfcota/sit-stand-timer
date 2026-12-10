@@ -11,6 +11,7 @@ things to do:
     - and can perhaps experimenting with hosting a server and such to keep this "app" running whenever i head to the url or whatever
 - might need per-monitor dpi scaling to make the text look sharp
 - ~~check and see if there is a taskbar icon associated with the applet or not, because it keeps disappearing on me on the work computer. Figure out a way to make it a selectable window, like by using alt tab and such. this might also be a pillow issue since pillow is not installed on the work computer.~~
+    - also need to figure out a way that if the title bar is missing that is can still be selectable for alt tab because it keeps disappearing on me and I don't know where to go to find it other than go back to my original monitor setup or the task manager
 
 UX:
 settings are saved in %APPDATA%\SitStandTimer\config.json
