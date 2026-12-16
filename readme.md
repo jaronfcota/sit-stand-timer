@@ -21,6 +21,7 @@ things to do:
   - can also have tabs that see sitting and standing stats for different time periods like the past day, past week, past month, past three months, past 6 months, etc.
   - and this data should be preserved as this applet is getting updated with other features
 - perhaps have the applet ask whether you're fine with storing information in the APPDATA directory and have that be a toggle or something
+  - as in make a toggle whether data can be stored and have that toggle default to off or something
 
 UX:
 settings are saved in %APPDATA%\SitStandTimer\config.json
