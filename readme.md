@@ -12,6 +12,13 @@ things to do:
 - might need per-monitor dpi scaling to make the text look sharp
 - ~~check and see if there is a taskbar icon associated with the applet or not, because it keeps disappearing on me on the work computer. Figure out a way to make it a selectable window, like by using alt tab and such. this might also be a pillow issue since pillow is not installed on the work computer.~~
     - also need to figure out a way that if the title bar is missing that is can still be selectable for alt tab because it keeps disappearing on me and I don't know where to go to find it other than go back to my original monitor setup or the task manager
+- could also have a way to look at your stats
+      - like how long the timer was running, at the times and dates these changes happened, when things were reset, etc.
+      - can have graphs and a lot of stats about it
+      - might have to save that data to a .json or something in your home directory with the ability to have "stat tracking" turned off\
+      - essentially recreate the stats feature that's present in that one web sit-stand timer
+      - can also have tabs that see sitting and standing stats for different time periods like the past day, past week, past month, past three months, past 6 months, etc.
+      - and this data should be preserved as this applet is getting updated with other features
 
 UX:
 settings are saved in %APPDATA%\SitStandTimer\config.json
