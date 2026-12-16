@@ -14,6 +14,7 @@ things to do:
     - also need to figure out a way that if the title bar is missing that is can still be selectable for alt tab because it keeps disappearing on me and I don't know where to go to find it other than go back to my original monitor setup or the task manager
 - could also have a way to look at your stats
   - like how long the timer was running, at the times and dates these changes happened, when things were reset, etc.
+    - perhaps a way to implement this could be that each second that ticks counts for that timer, and then also have a graph of what phase you were in throughout the day
   - can have graphs and a lot of stats about it
   - might have to save that data to a .json or something in your home directory with the ability to have "stat tracking" turned off\
   - essentially recreate the stats feature that's present in that one web sit-stand timer
