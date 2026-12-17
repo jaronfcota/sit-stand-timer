@@ -234,6 +234,10 @@ class Store:
         """Extend (or finalize) a segment's end time."""
         self.conn.execute("UPDATE segments SET end_ts = ? WHERE id = ?", (end, segment_id))
 
+    def delete_segment(self, segment_id):
+        """Remove one segment (used to discard zero-length segments)."""
+        self.conn.execute("DELETE FROM segments WHERE id = ?", (segment_id,))
+
     # ---- queries ---------------------------------------------------------- #
     def has_data(self):
         """True if at least one segment is stored."""
@@ -453,7 +457,15 @@ class Recorder:
         self.set_state(prior, end)
 
     def _close_segment(self, now):
-        """Finalize the open segment's end time (never earlier than its start)."""
+        """Finalize the open segment's end time (never earlier than its start).
+
+        A segment that never lasted any time at all (for example "gray" for zero
+        seconds, when Start is pressed the instant the app opens) is deleted
+        instead of kept, so the data never fills up with empty entries.
+        """
         if self.seg_id is not None:
-            self.store.update_segment_end(self.seg_id, max(now, self.seg_start))
+            if now - self.seg_start <= 0:
+                self.store.delete_segment(self.seg_id)
+            else:
+                self.store.update_segment_end(self.seg_id, now)
             self.seg_id = None

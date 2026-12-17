@@ -24,6 +24,8 @@ Features
 * Persistent Windows toast notification (stays on screen until dismissed).
 * Appears in the taskbar and Alt+Tab even with the title bar hidden, and has
   keyboard shortcuts (see Tips) so you can always pause or quit it.
+* Statistics: records sit/stand history (see below), export/import as CSV.
+* Only one copy can run at a time (a system-wide lock; no admin rights needed).
 * Self-rescue: if you unplug a monitor / undock your laptop and the window is
   left on a screen that no longer exists, it moves itself back into view.
 
@@ -35,6 +37,24 @@ in Settings, the program creates a config file at
     %APPDATA%\\SitStandTimer\\config.json
 which records that permission and saves your preferences. Turning the option
 off again deletes that file (and the error log) after asking you to confirm.
+
+Statistics
+----------
+While the timer runs it keeps a history of how long you sit and stand (shown
+in the Statistics window: right-click the timer > Statistics..., or press T).
+Time is recorded to the second and shown in minutes. Paused / not-started /
+waiting / computer-asleep time is recorded as "gray" and never counted as
+sitting or standing. This history follows the same privacy rule as settings:
+it is kept in memory only (lost when you close the app) unless you allow the
+app to write data, in which case it is saved to
+    %APPDATA%\\SitStandTimer\\stats.db
+You can export/import it as CSV and delete it from the Statistics window's
+Data menu. Recording can be switched off in Settings.
+
+Only one copy of the app can run at a time (otherwise time would be counted
+twice). Starting a second copy does nothing except bring the first one forward.
+
+Two files: this program needs sit_stand_stats.py in the SAME folder.
 
 Setup (one time, only needed for the tray icon)
 -----------------------------------------------
@@ -55,7 +75,7 @@ Tips
 * Keyboard shortcuts (the timer window must be focused, e.g. after Alt+Tab):
       Space = start / pause / resume      R = reset the current timer
       S = skip to the other mode          Home = reset window position
-      Ctrl+Q = quit
+      T = statistics                      Ctrl+Q = quit
 
 How the file is organised
 -------------------------
@@ -83,6 +103,13 @@ import time          # monotonic clock for accurate timing
 import traceback     # formats errors for the error log
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk   # file picker, popup message, themed widgets
+
+# The statistics data layer lives in a separate file that must sit next to this
+# one. If it's missing the timer still works; only statistics are unavailable.
+try:
+    import sit_stand_stats as stats
+except ImportError:
+    stats = None
 
 # winsound ships with Python on Windows only. If we're not on Windows (or it's
 # missing for any reason) we set it to None and every sound call quietly does
@@ -134,6 +161,8 @@ CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), AP
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 # Any crash is written here, because a .pyw program has no console to show errors in.
 LOG_PATH = os.path.join(CONFIG_DIR, "error.log")
+# The statistics database. Only ever created on disk if the user allows writing data.
+STATS_PATH = os.path.join(CONFIG_DIR, "stats.db")
 
 # Every setting and its default value. load_config() starts from this dict and
 # overlays whatever was saved, so newly added settings always have a sane value
@@ -150,6 +179,8 @@ DEFAULTS = {
     "notify": True,                   # show the persistent Windows toast?
     "auto_start": True,               # after a switch, start the next period automatically?
                                       # (False = switch modes, then wait for you to press Start)
+    "record_stats": True,             # record sit/stand history for the Statistics window?
+    "clock_24h": False,               # show clock times in statistics as 24-hour instead of 12-hour?
     "topmost": True,                  # keep the timer above other windows?
     "compact": False,                 # force the compact layout?
     "borderless": True,               # hide the title bar?
@@ -196,6 +227,12 @@ FLASH = "#dc2626"          # red flash when it's time to switch
 MIN_W, MIN_H = 70, 26          # smallest the window is allowed to be
 FULL_W, FULL_H = 230, 125      # need at least this much to show buttons + status
 INLINE_H = 75                  # shorter than this -> single "SIT 12:34" line
+
+# Normally about 0.2 seconds pass between timer ticks. If the real-world clock
+# jumps forward by more than this many seconds between two ticks, the computer
+# was asleep (or frozen). That time is recorded as gray and the countdown does
+# not advance during it.
+SLEEP_GAP_SECS = 30
 
 
 # --------------------------------------------------------------------------- #
@@ -254,12 +291,12 @@ def save_config(cfg):
 
 
 def delete_saved_data():
-    """Delete everything this program has saved: config file, error log, and the folder.
+    """Delete everything this program has saved: config file, error log, statistics database, and the folder.
 
     Used when the user withdraws permission. The folder is only removed if it
     is empty, so we never delete anything we didn't create.
     """
-    for path in (CONFIG_PATH, LOG_PATH):
+    for path in (CONFIG_PATH, LOG_PATH, STATS_PATH, STATS_PATH + "-journal"):
         try:
             os.remove(path)
         except OSError:                       # already gone, or can't be removed
@@ -453,6 +490,68 @@ def fmt(seconds):
 
 
 # --------------------------------------------------------------------------- #
+# Only one copy at a time
+# --------------------------------------------------------------------------- #
+# Two copies running together would both record statistics (counting the same
+# minute twice) and both fire alerts. So the first copy takes a "named mutex": a
+# tiny in-memory marker object that Windows keeps for us, visible to every
+# program the same user runs. A second copy tries to create the same name,
+# discovers it already exists, and exits. No files are written, and no
+# administrator rights are needed (it's the "Local" namespace, per user session).
+# Windows removes the mutex automatically when the program exits or crashes, so
+# it can never get "stuck".
+#
+# Besides the mutex there's a named "event" the second copy fires on its way out;
+# the first copy notices it and brings its window to the front.
+_instance = {}       # keeps the Windows handles alive for as long as the program runs
+
+
+def acquire_single_instance():
+    """Return True if this is the only copy running (and claim that spot), else False.
+
+    When it returns False, the already-running copy has been asked to come to
+    the front and this copy should exit quietly. On non-Windows systems, or if
+    anything about the check fails, it returns True so the app still starts.
+    """
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
+        k32.CreateEventW.restype = ctypes.c_void_p
+        k32.SetEvent.argtypes = [ctypes.c_void_p]
+        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.WaitForSingleObject.restype = ctypes.c_uint32
+        mutex = k32.CreateMutexW(None, False, "Local\\SitStandTimer.SingleInstance")
+        if not mutex:
+            return True                                  # couldn't create it: don't block startup
+        already_running = ctypes.get_last_error() == 183  # 183 = ERROR_ALREADY_EXISTS
+        event = k32.CreateEventW(None, False, False, "Local\\SitStandTimer.ShowWindow")
+        if already_running:
+            if event:
+                k32.SetEvent(event)                      # tell the first copy to come forward
+            return False
+        _instance.update(k32=k32, mutex=mutex, event=event)
+        return True
+    except Exception:
+        return True
+
+
+def show_requested():
+    """Return True (once) if another copy was started and asked this one to come forward."""
+    event = _instance.get("event")
+    if not event:
+        return False
+    try:
+        return _instance["k32"].WaitForSingleObject(event, 0) == 0   # 0 = signalled
+    except Exception:
+        return False
+
+
+# --------------------------------------------------------------------------- #
 # Main app
 # --------------------------------------------------------------------------- #
 class App:
@@ -487,6 +586,21 @@ class App:
     def __init__(self):
         """Load settings, set up timer state, build the window, start the tray."""
         self.cfg = load_config()
+
+        # ---- statistics ----
+        # The Store holds the data (in memory, or in stats.db if the user allowed
+        # writing data); the Recorder turns the timer's state into stored segments.
+        self.store = None
+        self.rec = None
+        self.stats_win = None                  # the Statistics window, when open
+        self.last_wall = time.time()           # real-world clock at the previous tick
+        if stats is not None:
+            try:
+                self.store = stats.Store(STATS_PATH if WRITE_ALLOWED else None)
+                self.rec = stats.Recorder(self.store)
+            except Exception:
+                log_error()
+                self.store = self.rec = None   # statistics off; the timer itself still works
 
         # ---- timer state ----
         self.mode = "sit"                          # which period we're in: "sit" or "stand"
@@ -587,6 +701,8 @@ class App:
         self.bind_keys()
         # Every 2 seconds, check the window hasn't been stranded off-screen.
         self.root.after(2000, self.watch_screen)
+        # Write the "start recording" marker (if recording is enabled).
+        self.stats_begin()
 
     # ---- UI building ------------------------------------------------------ #
     def px(self, n):
@@ -782,6 +898,7 @@ class App:
         m.add_checkbutton(label="Hide title bar", variable=border_v, command=set_border)
         m.add_checkbutton(label="Always on top", variable=top_v, command=set_top)
         m.add_separator()
+        m.add_command(label="Statistics...", command=self.open_stats, accelerator="T")
         m.add_command(label="Settings...", command=self.open_settings)
         m.add_command(label="Reset window position", command=self.reset_window_position,
                       accelerator="Home")
@@ -905,12 +1022,24 @@ class App:
         late, and monotonic() never jumps when the system clock changes.
         """
         self.drain_commands()
+        if show_requested():               # another copy was launched: come to the front
+            self.show_window()
         now = time.monotonic()
-        if self.running:
+        wall = time.time()
+        # Sleep detection: ticks are ~0.2 s apart, so a big jump of the real-world
+        # clock means the computer was asleep (or frozen). That stretch is recorded
+        # as gray, and the countdown doesn't advance through it (so we ignore the
+        # elapsed time this once, whether or not monotonic() counted the sleep).
+        slept = wall - self.last_wall > SLEEP_GAP_SECS
+        if slept and self.rec and self.cfg["record_stats"]:
+            self.rec.record_gap(self.last_wall, wall)
+        if self.running and not slept:
             self.remaining -= now - self.last
             if self.remaining <= 0:
                 self.switch(alert=True)
         self.last = now
+        self.last_wall = wall
+        self.stats_sync(wall)
         self.refresh()
         self.root.after(200, self.tick)
 
@@ -923,6 +1052,7 @@ class App:
         self.running = not self.running
         self.started = True
         self.last = time.monotonic()
+        self.stats_sync()
         self.refresh()
 
     def reset(self):
@@ -958,6 +1088,7 @@ class App:
         if alert and not self.cfg["auto_start"]:
             self.running = False     # stop counting down until the user restarts it
             self.started = False     # status line goes back to "Press Start"
+        self.stats_sync()            # the recorded state (sit / stand / gray) may have changed
         if alert:
             self.alert()
 
@@ -1024,6 +1155,7 @@ class App:
             pystray.MenuItem(lambda item: f"Reset {self.mode} timer", post(self.reset)),
             pystray.MenuItem("Skip to other mode", post(self.skip)),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Statistics...", post(self.open_stats)),
             pystray.MenuItem("Settings...", post(self.show_settings_from_tray)),
             pystray.MenuItem("Reset window position", post(self.reset_window_position)),
             pystray.MenuItem("Quit", post(self.quit_app)),
@@ -1204,6 +1336,8 @@ class App:
         for key in ("s", "S"):
             r.bind(f"<{key}>", lambda e: self.skip())
         r.bind("<Home>", lambda e: self.reset_window_position())
+        for key in ("t", "T"):
+            r.bind(f"<{key}>", lambda e: self.open_stats())
         for key in ("q", "Q"):
             r.bind(f"<Control-{key}>", lambda e: self.quit_app())
 
@@ -1290,6 +1424,8 @@ class App:
         border_var = tk.BooleanVar(value=self.cfg["borderless"])
         auto_var = tk.BooleanVar(value=self.cfg["auto_start"])
         write_var = tk.BooleanVar(value=self.cfg["allow_write"])
+        record_var = tk.BooleanVar(value=self.cfg["record_stats"])
+        clock_var = tk.BooleanVar(value=self.cfg["clock_24h"])
         ttk.Checkbutton(win, text="Persistent Windows notification", variable=notify_var).grid(
             row=9, column=0, columnspan=3, sticky="w", **pad)
         ttk.Button(win, text="Test", width=6,
@@ -1316,10 +1452,16 @@ class App:
                         "time the app starts. While on, a config file recording this permission "
                         f"and your settings is kept in:\n{CONFIG_DIR}")
                   ).grid(row=16, column=0, columnspan=4, sticky="w", padx=8)
+        rec_cb = ttk.Checkbutton(win, text="Record statistics (sit/stand history)", variable=record_var)
+        rec_cb.grid(row=17, column=0, columnspan=4, sticky="w", **pad)
+        ttk.Checkbutton(win, text="Use 24-hour clock in statistics",
+                        variable=clock_var).grid(row=18, column=0, columnspan=4, sticky="w", **pad)
+        if stats is None:
+            rec_cb.state(["disabled"])           # sit_stand_stats.py wasn't found next to this file
         if not TRAY_OK:
             ttk.Label(win, foreground="#666", wraplength=420, justify="left",
                       text="Tray icon unavailable. To enable it: pip install pystray pillow"
-                      ).grid(row=17, column=0, columnspan=4, sticky="w", padx=8, pady=(6, 0))
+                      ).grid(row=19, column=0, columnspan=4, sticky="w", padx=8, pady=(6, 0))
 
         def to_float(v, default):
             """Parse a spinbox's text as a number (minimum 0.1); keep `default` if it isn't one."""
@@ -1344,6 +1486,9 @@ class App:
             self.cfg["topmost"] = bool(top_var.get())
             self.cfg["close_to_tray"] = bool(tray_var.get())
             self.cfg["auto_start"] = bool(auto_var.get())
+            self.cfg["clock_24h"] = bool(clock_var.get())
+            record_changed = bool(record_var.get()) != bool(self.cfg["record_stats"])
+            self.cfg["record_stats"] = bool(record_var.get())
             border_changed = bool(border_var.get()) != bool(self.cfg["borderless"])
             self.cfg["borderless"] = bool(border_var.get())
             self.root.attributes("-topmost", self.cfg["topmost"])
@@ -1362,28 +1507,256 @@ class App:
                 # call just below creates the config file recording the permission.
                 self.cfg["allow_write"] = True
                 set_write_allowed(True)
+                self.stats_move_to_disk()        # keep this session's statistics too
             elif not want_write and self.cfg["allow_write"]:
-                # Permission withdrawn: confirm, then delete what was saved.
-                if messagebox.askyesno(
-                        "Stop saving data?",
-                        "Turning this off will delete the saved settings file and "
-                        f"error log in:\n{CONFIG_DIR}\n\n"
-                        "Your current settings stay active until you close the app, "
-                        "but won't be remembered next time. Continue?",
-                        parent=win):
+                # Permission withdrawn: warn (offering to export statistics first),
+                # then delete everything that was saved.
+                has_stats = bool(self.store and self.store.has_data())
+                msg = ("Turning this off will delete everything this app has saved in:\n"
+                       f"{CONFIG_DIR}\n\n"
+                       "  \u2022 your settings file\n"
+                       "  \u2022 the error log\n"
+                       + ("  \u2022 your saved statistics\n" if has_stats else "") +
+                       "\nYour current settings" + (" and this session's statistics" if has_stats else "") +
+                       " stay in memory until you close the app, but won't be remembered next time.")
+                if self.ask_delete(win, "Stop saving data?", msg, can_export=has_stats) == "delete":
+                    self.stats_move_to_memory()  # release the database file so it can be deleted
                     delete_saved_data()
                     self.cfg["allow_write"] = False
                     set_write_allowed(False)
-                # If the user says No, permission simply stays on.
+                # If the user cancels, permission simply stays on.
+
+            # --- turning statistics recording on or off ---
+            if record_changed and self.rec:
+                if self.cfg["record_stats"]:
+                    self.stats_begin()
+                else:
+                    self.rec.stop_session(time.time())
             save_config(self.cfg)               # does nothing unless permission is on
             win.destroy()
             if border_changed:                   # do this after closing the dialog
                 self.apply_borderless()
 
         btns = ttk.Frame(win)
-        btns.grid(row=18, column=0, columnspan=4, pady=10)
+        btns.grid(row=20, column=0, columnspan=4, pady=10)
         ttk.Button(btns, text="Save", command=apply).pack(side="left", padx=6)
         ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="left", padx=6)
+
+    # ---- Statistics: recording -------------------------------------------- #
+    def stats_begin(self):
+        """Start recording (writes the "start recording" marker) if recording is enabled."""
+        if not self.rec or not self.cfg["record_stats"]:
+            return
+        self.rec.start_session(time.time())
+        self.stats_sync()
+
+    def stats_sync(self, wall=None):
+        """Tell the Recorder what the timer is doing right now.
+
+        sit / stand while the timer is running, "gray" otherwise (paused, not
+        started, waiting for Start, ...). Cheap: the Recorder only writes when
+        the state actually changes, plus a save about once a minute.
+        """
+        if not self.rec or not self.cfg["record_stats"]:
+            return
+        wall = time.time() if wall is None else wall
+        self.rec.set_state(self.mode if self.running else "gray", wall)
+        self.rec.heartbeat(wall)
+
+    def stats_move_to_disk(self):
+        """Permission was just granted: move this session's statistics into stats.db."""
+        if not self.store:
+            return
+        try:
+            now = time.time()
+            if self.rec:
+                self.rec.flush(now)                  # make the copy end exactly "now"
+            if not self.store.attach_disk(STATS_PATH) and self.rec:
+                self.rec.rebind(now)                 # an old file was merged: row ids changed
+        except Exception:
+            log_error()
+
+    def stats_move_to_memory(self):
+        """Permission is being withdrawn: release stats.db so it can be deleted, keep data in memory."""
+        if not self.store:
+            return
+        try:
+            if self.rec:
+                self.rec.flush(time.time())
+            self.store.detach_to_memory()
+        except Exception:
+            log_error()
+
+    # ---- Statistics: data controls (export / import / delete) ------------- #
+    def _delete_dialog(self, parent, title, message, can_export, delete_label):
+        """Show the warning dialog and return "export", "delete" or "cancel"."""
+        result = {"v": "cancel"}
+        dlg = tk.Toplevel(parent)
+        dlg.title(title)
+        dlg.transient(parent)
+        dlg.resizable(False, False)
+        dlg.attributes("-topmost", True)
+        ttk.Label(dlg, text=message, wraplength=self.px(440), justify="left").pack(padx=18, pady=(18, 12))
+        row = ttk.Frame(dlg)
+        row.pack(pady=(0, 16))
+
+        def pick(value):
+            result["v"] = value
+            dlg.destroy()
+
+        if can_export:
+            ttk.Button(row, text="Export statistics first...", command=lambda: pick("export")).pack(side="left", padx=6)
+        ttk.Button(row, text=delete_label, command=lambda: pick("delete")).pack(side="left", padx=6)
+        ttk.Button(row, text="Cancel", command=lambda: pick("cancel")).pack(side="left", padx=6)
+        dlg.protocol("WM_DELETE_WINDOW", lambda: pick("cancel"))
+        dlg.wait_visibility()
+        dlg.grab_set()                       # make the dialog modal
+        parent.wait_window(dlg)
+        return result["v"]
+
+    def ask_delete(self, parent, title, message, can_export=True, delete_label="Delete everything"):
+        """Warn the user before deleting data; returns "delete" or "cancel".
+
+        If the user picks "Export statistics first...", the export runs and the
+        warning is shown again, so deleting is always a separate, deliberate click.
+        """
+        while True:
+            choice = self._delete_dialog(parent, title, message, can_export, delete_label)
+            if choice == "export":
+                self.export_stats(parent)
+                continue
+            return choice
+
+    def export_stats(self, parent):
+        """Save all statistics to a CSV file the user chooses."""
+        if not self.store:
+            return
+        path = filedialog.asksaveasfilename(
+            parent=parent, title="Export statistics", defaultextension=".csv",
+            initialfile="sit_stand_statistics.csv", filetypes=[("CSV file", "*.csv")])
+        if not path:
+            return
+        try:
+            if self.rec:
+                self.rec.flush(time.time())
+            n = self.store.export_csv(path)
+            messagebox.showinfo("Export complete", f"Exported {n} periods to:\n{path}", parent=parent)
+        except OSError as e:
+            messagebox.showerror("Export failed", str(e), parent=parent)
+
+    def import_stats(self, parent):
+        """Merge a statistics CSV file into the current data (never replaces anything)."""
+        if not self.store:
+            return
+        path = filedialog.askopenfilename(
+            parent=parent, title="Import statistics", filetypes=[("CSV file", "*.csv"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            if self.rec:
+                self.rec.flush(time.time())
+            r = self.store.import_csv(path)
+        except (OSError, ValueError) as e:
+            messagebox.showerror("Import failed", str(e), parent=parent)
+            return
+        messagebox.showinfo(
+            "Import complete",
+            f"Added {r['added']} periods.\n"
+            f"Skipped {r['skipped_overlap']} that overlap data you already have.\n"
+            f"Ignored {r['invalid']} rows that couldn't be read.", parent=parent)
+
+    def delete_statistics(self, parent):
+        """Delete ALL statistics (not settings), after a warning that offers to export first."""
+        if not self.store:
+            return
+        msg = ("This will permanently delete all of your recorded sit/stand statistics, "
+               + ("including the saved copy in:\n" + STATS_PATH if self.store.on_disk
+                  else "from this session.")
+               + "\n\nYour settings are not affected. Recording continues from now.")
+        if self.ask_delete(parent, "Delete all statistics?", msg,
+                           can_export=self.store.has_data(), delete_label="Delete statistics") == "delete":
+            self.store.clear_all()
+            if self.rec:
+                self.rec.rebind(time.time())      # the old rows are gone: continue on fresh ones
+
+    # ---- Statistics window (charts come next) ------------------------------ #
+    def open_stats(self):
+        """Open the Statistics window, or bring it forward if it's already open."""
+        if not self.store:
+            messagebox.showinfo(
+                "Statistics unavailable",
+                "Statistics need the file sit_stand_stats.py in the same folder as this program.")
+            return
+        if self.stats_win is not None and self.stats_win.winfo_exists():
+            self.stats_win.deiconify()
+            self.stats_win.lift()
+            self.stats_win.focus_force()
+            return
+        self.build_stats_window()
+
+    def build_stats_window(self):
+        """Create the Statistics window: today's totals plus the Data menu (export/import/delete)."""
+        win = tk.Toplevel(self.root)
+        self.stats_win = win
+        win.title("Statistics")
+        win.geometry(f"{self.px(480)}x{self.px(340)}")
+        win.attributes("-topmost", bool(self.cfg["topmost"]))
+        outer = ttk.Frame(win, padding=16)
+        outer.pack(fill="both", expand=True)
+
+        top = ttk.Frame(outer)
+        top.pack(fill="x")
+        ttk.Label(top, text="Today so far", font=("Segoe UI", 12, "bold")).pack(side="left")
+        mb = ttk.Menubutton(top, text="Data \u25be")
+        mb.pack(side="right")
+        menu = tk.Menu(mb, tearoff=0)
+        menu.add_command(label="Export statistics (CSV)...", command=lambda: self.export_stats(win))
+        menu.add_command(label="Import statistics (CSV)...", command=lambda: self.import_stats(win))
+        menu.add_separator()
+        menu.add_command(label="Delete all statistics...", command=lambda: self.delete_statistics(win))
+        mb["menu"] = menu
+
+        # One row per state: a color swatch (the same colors the timer uses), a name, and today's total.
+        vals = {}
+        grid = ttk.Frame(outer)
+        grid.pack(fill="x", pady=(12, 8))
+        rows = (("sit", "Sitting", COLORS["sit"]), ("stand", "Standing", COLORS["stand"]),
+                ("gray", "Paused / not started / asleep", PAUSED_GRAY))
+        for i, (key, label, color) in enumerate(rows):
+            tk.Label(grid, width=2, bg=color).grid(row=i, column=0, padx=(0, 8), pady=3)
+            ttk.Label(grid, text=label).grid(row=i, column=1, sticky="w")
+            v = tk.StringVar()
+            vals[key] = v
+            ttk.Label(grid, textvariable=v, font=("Segoe UI", 11, "bold")).grid(row=i, column=2, sticky="e", padx=(24, 0))
+        grid.columnconfigure(1, weight=1)
+
+        status = tk.StringVar()
+        ttk.Label(outer, textvariable=status, wraplength=self.px(440), foreground="#555").pack(anchor="w", pady=(4, 8))
+        ttk.Label(outer, text="The Timeline and Totals charts are coming in the next update.",
+                  foreground="#555").pack(anchor="w")
+
+        def update():
+            """Refresh the numbers once a second while the window is open."""
+            if not win.winfo_exists():
+                return
+            now = time.time()
+            if self.rec:
+                self.rec.flush(now)              # include the still-growing current segment
+            midnight = stats.local_midnight(now)
+            tomorrow = stats.local_midnight(now, days_ago=-1)
+            totals = self.store.totals_between(midnight, tomorrow)
+            for key, var in vals.items():
+                var.set(stats.fmt_duration(totals[key]))
+            if not self.cfg["record_stats"]:
+                status.set("Recording is turned off in Settings.")
+            elif self.store.on_disk:
+                status.set(f"Saved to: {STATS_PATH}")
+            else:
+                status.set("Kept in memory only (lost when the app closes). Turn on the APPDATA "
+                           "option in Settings to keep your history.")
+            win.after(1000, update)
+
+        update()
 
     # ---- Lifecycle -------------------------------------------------------- #
     def on_close(self):
@@ -1402,6 +1775,10 @@ class App:
         """Save settings, stop the tray icon, and close the program."""
         self.remember_geometry()
         save_config(self.cfg)
+        if self.rec:
+            self.rec.stop_session(time.time())    # the "stop recording" marker
+        if self.store:
+            self.store.close()
         if self.tray:
             try:
                 self.tray.stop()     # ends the tray thread and removes the icon
@@ -1420,6 +1797,8 @@ class App:
 # This block runs only when the file is executed directly (double-clicked or
 # `python sit_stand_timer.pyw`), not when it is imported by another script.
 if __name__ == "__main__":
+    if not acquire_single_instance():
+        sys.exit(0)        # another copy is already running; it has been asked to come forward
     try:
         App().run()
     except Exception:
