@@ -27,6 +27,15 @@ Features
 * Self-rescue: if you unplug a monitor / undock your laptop and the window is
   left on a screen that no longer exists, it moves itself back into view.
 
+Privacy: nothing is written to disk unless you allow it
+--------------------------------------------------------
+By default this program does NOT create or save any files. Your settings last
+only until you close it. If you turn on "Allow app to write data to APPDATA"
+in Settings, the program creates a config file at
+    %APPDATA%\\SitStandTimer\\config.json
+which records that permission and saves your preferences. Turning the option
+off again deletes that file (and the error log) after asking you to confirm.
+
 Setup (one time, only needed for the tray icon)
 -----------------------------------------------
     pip install pystray pillow
@@ -118,8 +127,9 @@ if os.name == "nt":
 # --------------------------------------------------------------------------- #
 APP_NAME = "SitStandTimer"
 
-# Settings live in %APPDATA%\SitStandTimer\config.json. Keeping them outside the
-# script means they survive edits to the script and rebuilds of an .exe.
+# If the user allows it, settings live in %APPDATA%\SitStandTimer\config.json.
+# Keeping them outside the script means they survive edits to the script and
+# rebuilds of an .exe. Nothing is written there unless the user opts in.
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 # Any crash is written here, because a .pyw program has no console to show errors in.
@@ -129,6 +139,7 @@ LOG_PATH = os.path.join(CONFIG_DIR, "error.log")
 # overlays whatever was saved, so newly added settings always have a sane value
 # even when an older config file is loaded.
 DEFAULTS = {
+    "allow_write": False,             # permission to save files to APPDATA (OFF until the user opts in)
     "sit_min": 45.0,                  # length of a sitting period, in minutes
     "stand_min": 15.0,                # length of a standing period, in minutes
     "sit_sound": "Falling chime",     # sound played when it's time to SIT
@@ -144,7 +155,6 @@ DEFAULTS = {
     "borderless": True,               # hide the title bar?
     "close_to_tray": True,            # does the window's close button hide it to the tray?
     "geometry": "",                   # remembered window size/position, e.g. "280x190+100+100"
-    "tray_warned": False,             # have we already told the user the tray packages are missing?
 }
 
 # Tone presets for winsound.Beep. Each is a list of (frequency in Hz, duration
@@ -191,31 +201,71 @@ INLINE_H = 75                  # shorter than this -> single "SIT 12:34" line
 # --------------------------------------------------------------------------- #
 # Config
 # --------------------------------------------------------------------------- #
-def load_config():
-    """Return the settings dict: the defaults overlaid with the saved file.
+# Master switch for EVERYTHING that writes to disk (config file, error log, and
+# the statistics feature later on). It starts False. It only becomes True when
+# load_config() finds a config file in which the user previously gave
+# permission, or when the user ticks the permission box in Settings.
+WRITE_ALLOWED = False
 
-    If the file doesn't exist yet or is corrupt, we just fall back to defaults
-    rather than crashing on startup.
+
+def set_write_allowed(flag):
+    """Turn the disk-writing master switch on or off."""
+    global WRITE_ALLOWED
+    WRITE_ALLOWED = bool(flag)
+
+
+def load_config():
+    """Return the settings dict.
+
+    The default is the built-in DEFAULTS. Saved settings are only used if a
+    config file exists AND it records that the user gave permission
+    ("allow_write": true). Anything else (no file, an old file from before the
+    permission option existed, a corrupt file) means: run with defaults and
+    write nothing. Reading never creates or changes any file.
     """
     cfg = dict(DEFAULTS)                      # copy so DEFAULTS itself is never modified
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            cfg.update(json.load(f))          # saved values win over defaults
+            saved = json.load(f)
+        if isinstance(saved, dict) and saved.get("allow_write") is True:
+            cfg.update(saved)                 # saved values win over defaults
+            set_write_allowed(True)           # permission was granted in an earlier session
     except (OSError, ValueError):             # missing file, bad permissions, or invalid JSON
         pass
     return cfg
 
 
 def save_config(cfg):
-    """Write the settings dict to disk as pretty-printed JSON.
+    """Write the settings dict to disk as pretty-printed JSON, IF the user allowed it.
 
+    When permission hasn't been granted this does nothing at all, so it is safe
+    to call from anywhere (the rest of the program doesn't need to check).
     Failures (read-only disk, etc.) are silently ignored: losing a setting is
     far less bad than crashing a background timer.
     """
+    if not WRITE_ALLOWED:
+        return
     try:
         os.makedirs(CONFIG_DIR, exist_ok=True)   # create the folder on first save
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
+    except OSError:
+        pass
+
+
+def delete_saved_data():
+    """Delete everything this program has saved: config file, error log, and the folder.
+
+    Used when the user withdraws permission. The folder is only removed if it
+    is empty, so we never delete anything we didn't create.
+    """
+    for path in (CONFIG_PATH, LOG_PATH):
+        try:
+            os.remove(path)
+        except OSError:                       # already gone, or can't be removed
+            pass
+    try:
+        os.rmdir(CONFIG_DIR)                  # only succeeds on an empty folder
     except OSError:
         pass
 
@@ -226,7 +276,12 @@ def log_error(exc_info=None):
     A .pyw program runs with no console window, so without this a crash would
     just look like "nothing happened". exc_info is a (type, value, traceback)
     tuple; if omitted, the exception currently being handled is used.
+
+    Like everything else that writes to disk, this does nothing unless the user
+    has allowed the app to write data.
     """
+    if not WRITE_ALLOWED:
+        return
     try:
         os.makedirs(CONFIG_DIR, exist_ok=True)
         with open(LOG_PATH, "a", encoding="utf-8") as f:
@@ -532,16 +587,6 @@ class App:
         self.bind_keys()
         # Every 2 seconds, check the window hasn't been stranded off-screen.
         self.root.after(2000, self.watch_screen)
-
-        # One-time heads-up if the tray packages aren't installed.
-        if not TRAY_OK and not self.cfg["tray_warned"]:
-            self.cfg["tray_warned"] = True
-            save_config(self.cfg)
-            self.root.after(500, lambda: messagebox.showinfo(
-                "Tray icon unavailable",
-                "The system tray icon needs two small packages:\n\n"
-                "    pip install pystray pillow\n\n"
-                "The timer works fine without them (this message only shows once)."))
 
     # ---- UI building ------------------------------------------------------ #
     def px(self, n):
@@ -1244,6 +1289,7 @@ class App:
         tray_var = tk.BooleanVar(value=self.cfg["close_to_tray"])
         border_var = tk.BooleanVar(value=self.cfg["borderless"])
         auto_var = tk.BooleanVar(value=self.cfg["auto_start"])
+        write_var = tk.BooleanVar(value=self.cfg["allow_write"])
         ttk.Checkbutton(win, text="Persistent Windows notification", variable=notify_var).grid(
             row=9, column=0, columnspan=3, sticky="w", **pad)
         ttk.Button(win, text="Test", width=6,
@@ -1259,6 +1305,21 @@ class App:
                         variable=border_var).grid(row=12, column=0, columnspan=4, sticky="w", **pad)
         ttk.Checkbutton(win, text="Auto-start the next timer after a switch",
                         variable=auto_var).grid(row=13, column=0, columnspan=4, sticky="w", **pad)
+
+        ttk.Separator(win).grid(row=14, column=0, columnspan=4, sticky="ew", pady=4)
+        # The data-writing permission. Off by default; nothing is saved to disk until this is ticked.
+        ttk.Checkbutton(win, text="Allow app to write data to APPDATA (saves your settings; "
+                                  "statistics in a future update)",
+                        variable=write_var).grid(row=15, column=0, columnspan=4, sticky="w", **pad)
+        ttk.Label(win, foreground="#666", wraplength=420, justify="left",
+                  text=("While off, nothing is written to your computer and settings reset every "
+                        "time the app starts. While on, a config file recording this permission "
+                        f"and your settings is kept in:\n{CONFIG_DIR}")
+                  ).grid(row=16, column=0, columnspan=4, sticky="w", padx=8)
+        if not TRAY_OK:
+            ttk.Label(win, foreground="#666", wraplength=420, justify="left",
+                      text="Tray icon unavailable. To enable it: pip install pystray pillow"
+                      ).grid(row=17, column=0, columnspan=4, sticky="w", padx=8, pady=(6, 0))
 
         def to_float(v, default):
             """Parse a spinbox's text as a number (minimum 0.1); keep `default` if it isn't one."""
@@ -1293,13 +1354,34 @@ class App:
             old = old_sit if self.mode == "sit" else old_stand
             new = self.cfg[f"{self.mode}_min"]
             self.remaining = max(1.0, self.remaining + (new - old) * 60)
-            save_config(self.cfg)
+
+            # --- the data-writing permission ---
+            want_write = bool(write_var.get())
+            if want_write and not self.cfg["allow_write"]:
+                # Permission granted: from here on saves work, and the save_config
+                # call just below creates the config file recording the permission.
+                self.cfg["allow_write"] = True
+                set_write_allowed(True)
+            elif not want_write and self.cfg["allow_write"]:
+                # Permission withdrawn: confirm, then delete what was saved.
+                if messagebox.askyesno(
+                        "Stop saving data?",
+                        "Turning this off will delete the saved settings file and "
+                        f"error log in:\n{CONFIG_DIR}\n\n"
+                        "Your current settings stay active until you close the app, "
+                        "but won't be remembered next time. Continue?",
+                        parent=win):
+                    delete_saved_data()
+                    self.cfg["allow_write"] = False
+                    set_write_allowed(False)
+                # If the user says No, permission simply stays on.
+            save_config(self.cfg)               # does nothing unless permission is on
             win.destroy()
             if border_changed:                   # do this after closing the dialog
                 self.apply_borderless()
 
         btns = ttk.Frame(win)
-        btns.grid(row=14, column=0, columnspan=4, pady=10)
+        btns.grid(row=18, column=0, columnspan=4, pady=10)
         ttk.Button(btns, text="Save", command=apply).pack(side="left", padx=6)
         ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="left", padx=6)
 
@@ -1343,14 +1425,18 @@ if __name__ == "__main__":
     except Exception:
         # Startup/crash safety net: write the error to error.log and, on
         # Windows, show a message box so the failure isn't silent.
-        log_error()
+        log_error()                       # only writes a file if the user allowed it
         if os.name == "nt":
             try:
                 import ctypes
+                # If we may not write a log file, put the error details in the box itself.
+                if WRITE_ALLOWED:
+                    details = f"Details were saved to:\n{LOG_PATH}"
+                else:
+                    details = "Details:\n" + traceback.format_exc()[-1200:]
                 ctypes.windll.user32.MessageBoxW(
                     0,
-                    "The Sit/Stand Timer hit an error and could not start.\n\n"
-                    f"Details were saved to:\n{LOG_PATH}",
+                    "The Sit/Stand Timer hit an error and could not start.\n\n" + details,
                     "Sit/Stand Timer", 0x10)   # 0x10 = error icon
             except Exception:
                 pass
