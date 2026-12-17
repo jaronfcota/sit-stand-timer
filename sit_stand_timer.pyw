@@ -22,6 +22,10 @@ Features
 * Customizable sound for each change (tone presets, Windows system sounds, or
   your own .wav file).
 * Persistent Windows toast notification (stays on screen until dismissed).
+* Appears in the taskbar and Alt+Tab even with the title bar hidden, and has
+  keyboard shortcuts (see Tips) so you can always pause or quit it.
+* Self-rescue: if you unplug a monitor / undock your laptop and the window is
+  left on a screen that no longer exists, it moves itself back into view.
 
 Setup (one time, only needed for the tray icon)
 -----------------------------------------------
@@ -39,6 +43,10 @@ Tips
 * Double-click the time to toggle compact mode.
 * In borderless mode, hover over the window to reveal the close (x) button and
   the resize grip.
+* Keyboard shortcuts (the timer window must be focused, e.g. after Alt+Tab):
+      Space = start / pause / resume      R = reset the current timer
+      S = skip to the other mode          Home = reset window position
+      Ctrl+Q = quit
 
 How the file is organised
 -------------------------
@@ -518,8 +526,12 @@ class App:
         # Kick off the two repeating loops: the timer tick and the hover check.
         self.root.after(200, self.tick)
         self.root.after(120, self.poll_hover)
-        # Make absolutely sure the window is visible and on top once it has been drawn.
-        self.root.after(150, self.show_window)
+        # Once the window has been drawn: register it with the taskbar / Alt+Tab
+        # (borderless mode) and make sure it is visible and on top.
+        self.root.after(150, self.make_taskbar_window)
+        self.bind_keys()
+        # Every 2 seconds, check the window hasn't been stranded off-screen.
+        self.root.after(2000, self.watch_screen)
 
         # One-time heads-up if the tray packages aren't installed.
         if not TRAY_OK and not self.cfg["tray_warned"]:
@@ -599,9 +611,16 @@ class App:
         self.root.attributes("-topmost", bool(self.cfg["topmost"]))
         if not on:
             self.set_overlays(False)    # a normal title bar has its own close/resize
+        elif was_visible:
+            # Toggling the frame resets the window's taskbar registration, so redo it.
+            self.root.after(50, self.make_taskbar_window)
 
     def drag_start(self, e):
-        """Mouse pressed on the timer face: remember where inside the window we grabbed it."""
+        """Mouse pressed on the timer face: remember where inside the window we grabbed it.
+
+        Also takes keyboard focus, so the keyboard shortcuts work right after a click.
+        """
+        self.root.focus_force()
         if self.cfg["borderless"]:
             # Offset between the mouse (screen coords) and the window's top-left corner.
             self._drag = (e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y())
@@ -683,9 +702,11 @@ class App:
         """
         m = tk.Menu(self.root, tearoff=0)
         run_label = "Pause" if self.running else ("Resume" if self.started else "Start")
-        m.add_command(label=run_label, command=self.toggle_run)
-        m.add_command(label=f"Reset {self.mode} timer", command=self.reset)
-        m.add_command(label="Skip to other mode", command=self.skip)
+        # (accelerator= only displays the shortcut next to the label; the real key
+        # bindings are set up in bind_keys.)
+        m.add_command(label=run_label, command=self.toggle_run, accelerator="Space")
+        m.add_command(label=f"Reset {self.mode} timer", command=self.reset, accelerator="R")
+        m.add_command(label="Skip to other mode", command=self.skip, accelerator="S")
         m.add_separator()
 
         # Checkbutton menu items need Tk variables to hold their ticked state.
@@ -717,10 +738,11 @@ class App:
         m.add_checkbutton(label="Always on top", variable=top_v, command=set_top)
         m.add_separator()
         m.add_command(label="Settings...", command=self.open_settings)
-        m.add_command(label="Reset window position", command=self.reset_window_position)
+        m.add_command(label="Reset window position", command=self.reset_window_position,
+                      accelerator="Home")
         if self.tray:
             m.add_command(label="Hide to tray", command=self.toggle_window)
-        m.add_command(label="Quit", command=self.quit_app)
+        m.add_command(label="Quit", command=self.quit_app, accelerator="Ctrl+Q")
         try:
             # Giving the window focus first helps the menu dismiss properly when
             # the user clicks elsewhere (borderless windows are quirky here).
@@ -1024,30 +1046,121 @@ class App:
         self.root.lift()
         self.root.focus_force()
 
-    def ensure_on_screen(self):
-        """If the window is positioned (almost) entirely off-screen, move it back.
+    def point_on_screen(self, x, y):
+        """Return True if the screen point (x, y) lies on a monitor that is connected right now.
 
-        Reads the saved "WIDTHxHEIGHT+X+Y" geometry and checks that at least a
-        small margin of the window overlaps the visible desktop. If not, the
-        window is reset to the top-right corner of the main screen.
+        On Windows this asks the OS directly (MonitorFromPoint with flag 0 =
+        MONITOR_DEFAULTTONULL, which returns nothing if the point isn't on any
+        monitor). That is accurate for multi-monitor setups, including layouts
+        where a monitor sits to the left of or above the main one. If that
+        isn't available, we fall back to a simple check against the main screen.
+        """
+        if os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+                user32 = ctypes.windll.user32
+                user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+                user32.MonitorFromPoint.restype = ctypes.c_void_p
+                return bool(user32.MonitorFromPoint(wintypes.POINT(int(x), int(y)), 0))
+            except Exception:
+                pass
+        return 0 <= x < self.root.winfo_screenwidth() and 0 <= y < self.root.winfo_screenheight()
+
+    def ensure_on_screen(self):
+        """If the window's centre is not on any connected monitor, move it back into view.
+
+        Parses the window's "WIDTHxHEIGHT+X+Y" geometry string (negative
+        positions appear as "+-1500" or "-1500", which the pattern handles) and
+        tests the window's centre point. If that point isn't on a monitor, the
+        window is stranded (for example its monitor was unplugged), so it is
+        reset to the top-right corner of the main screen.
         """
         try:
             self.root.update_idletasks()
-            m = re.match(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", self.root.geometry())
+            m = re.match(r"(\d+)x(\d+)([+-]-?\d+)([+-]-?\d+)", self.root.geometry())
             if not m:
-                return                          # no explicit position saved; nothing to check
-            w, h, x, y = (int(v) for v in m.groups())
-            # The "virtual root" is the whole desktop (all monitors together).
-            vx, vy = self.root.winfo_vrootx(), self.root.winfo_vrooty()
-            vw = self.root.winfo_vrootwidth() or self.root.winfo_screenwidth()
-            vh = self.root.winfo_vrootheight() or self.root.winfo_screenheight()
-            margin = self.px(40)
-            off_screen = (x + w < vx + margin or x > vx + vw - margin or
-                          y + h < vy + margin or y > vy + vh - margin)
-            if off_screen:
+                return                          # no explicit position yet; nothing to check
+            w, h = int(m.group(1)), int(m.group(2))
+            x, y = (int(g.replace("+", "")) for g in m.group(3, 4))
+            if not self.point_on_screen(x + w // 2, y + h // 2):
                 self.reset_window_position()
         except Exception:
             log_error()
+
+    def watch_screen(self):
+        """Every 2 seconds: if the window is showing, make sure it hasn't been stranded.
+
+        This handles monitors being unplugged or a laptop being undocked while
+        the timer is running. Windows does not move borderless windows for you
+        in that situation, so we do it ourselves.
+        """
+        if self.root.state() == "normal":
+            self.ensure_on_screen()
+        self.root.after(2000, self.watch_screen)
+
+    def make_taskbar_window(self):
+        """Make the window show up in the taskbar and Alt+Tab, even when borderless.
+
+        Why this is needed: a window whose title bar was removed with Tk's
+        overrideredirect() is treated by Windows as a tool/pop-up window, so it
+        gets no taskbar button and is skipped by Alt+Tab. If it ends up behind
+        other windows or off-screen there is then no way to select it.
+
+        The fix is to change the window's "extended style" flags directly:
+        turn OFF WS_EX_TOOLWINDOW and turn ON WS_EX_APPWINDOW, which means
+        "treat me as a normal application window". Windows only re-reads those
+        flags when a window is shown again, so we hide it and show it a moment
+        later. Tk's winfo_id() is the inner client area; the real top-level
+        window (the one with the style flags) is its parent.
+
+        Finally we always make sure the window is shown and focused.
+        """
+        try:
+            if os.name == "nt" and self.cfg["borderless"]:
+                import ctypes
+                GWL_EXSTYLE = -20
+                WS_EX_APPWINDOW = 0x00040000
+                WS_EX_TOOLWINDOW = 0x00000080
+                user32 = ctypes.windll.user32
+                # Declare argument/return types so 64-bit window handles aren't truncated.
+                user32.GetParent.argtypes = [ctypes.c_void_p]
+                user32.GetParent.restype = ctypes.c_void_p
+                user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                user32.GetWindowLongW.restype = ctypes.c_long
+                user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+                user32.SetWindowLongW.restype = ctypes.c_long
+                self.root.update_idletasks()
+                hwnd = user32.GetParent(self.root.winfo_id())
+                style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                style = (style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+                if self.root.state() != "withdrawn":
+                    # Hide now, show again shortly, so Windows applies the new style.
+                    self.root.withdraw()
+                    self.root.after(30, self.show_window)
+                    return
+        except Exception:
+            log_error()
+        if self.root.state() != "withdrawn":
+            self.show_window()
+
+    def bind_keys(self):
+        """Register keyboard shortcuts (they work whenever the timer window has focus).
+
+        This is what makes the timer controllable even when its title bar and
+        buttons are hidden or tiny: Alt+Tab to the window, then press a key.
+        Both lower- and upper-case letters are bound so Caps Lock doesn't matter.
+        """
+        r = self.root
+        r.bind("<space>", lambda e: self.toggle_run())
+        for key in ("r", "R"):
+            r.bind(f"<{key}>", lambda e: self.reset())
+        for key in ("s", "S"):
+            r.bind(f"<{key}>", lambda e: self.skip())
+        r.bind("<Home>", lambda e: self.reset_window_position())
+        for key in ("q", "Q"):
+            r.bind(f"<Control-{key}>", lambda e: self.quit_app())
 
     def reset_window_position(self):
         """Put the window back at its default size in the top-right of the main screen.
