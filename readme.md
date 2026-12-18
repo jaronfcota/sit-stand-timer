@@ -22,6 +22,9 @@ things to do:
   - and this data should be preserved as this applet is getting updated with other features
 - perhaps have the applet ask whether you're fine with storing information in the APPDATA directory and have that be a toggle or something
   - as in make a toggle whether data can be stored and have that toggle default to off or something
+- add a color selector for sitting and standing, and the stats colors should be the same as those ones
+- change the taskbar icon, perhaps
+- also have "lock" function the same way as "sleep" if that's possible
 
 UX:
 settings are saved in %APPDATA%\SitStandTimer\config.json
